@@ -328,12 +328,14 @@ void crash_exit_process(void) {
             close(s_report_fd);
             s_report_fd = -1;
         }
-        if (s_recovery_exit == 2) {
-            s_deadline_exit = 1;
-            s_crash_ms = uptime_ms() | 1u; /* the watchdog times this: it ends the process if aptExit hangs */
-            s_deadline_ms = (s_crash_ms + 4500u) | 1u;
-            aptExit(); /* runs the chainloader set by the recovery service */
-        }
+        /* aptExit in every exit, not only for a chainload: it tells APT the application closes (the HOME Menu
+         * then takes the screen back) and runs the chainloader when the recovery service set one. svcExitProcess
+         * alone ends the process without that, and the console stayed on the crash screen until a restart. The
+         * watchdog ends the process if aptExit hangs (4.5 s; the guard at 8 s). */
+        s_deadline_exit = 1;
+        s_crash_ms = uptime_ms() | 1u;
+        s_deadline_ms = (s_crash_ms + 4500u) | 1u;
+        aptExit();
     }
     svcExitProcess();
     for (;;) {
