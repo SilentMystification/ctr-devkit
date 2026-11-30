@@ -50,10 +50,20 @@ the title entry by entry; each entry ends on its until pattern, its frame count,
 its timeout, a crash is recorded and the queue goes on. `queue pull DIR` fetches
 results.txt and the collected files.
 
+--transport auto|dev|ftp (default auto, or $DEVUPDATE_TRANSPORT): push, files and log normally use the
+dev server (--port, 5050). With auto, when that port refuses or times out (10 s) and the console runs an
+FTP server (ftpd, port 5000, --ftp-port), the same commands go over FTP instead: push uploads the CIA to
+the files folder (--ftp-dir, default /3ds/ttyd/queue) and checks the size there; files put/get/ls/rm and log
+work in that folder, "@/" is --ftp-game-dir (/3ds/ttyd) and "@luma/" is /luma/dumps. An FTP push can NOT
+install: install the CIA on the console (FBI > SD > 3ds > ttyd > queue, or the game's own updater), no remote
+install exists. Exit status 3 means "uploaded and verified, not installed". Connection errors on FTP retry
+3 times, 20 s apart (the console's ARP entry needs time to warm up).
+
 Exit status: 0 done, 1 the console reported an error, 2 no connection or
-usage error.
+usage error, 3 (FTP push only) uploaded but not installed.
 """
 import argparse
+import ftplib
 import json
 import os
 import re
@@ -326,6 +336,8 @@ def push_with_fallback(args, cia, flags, switches):
 
 
 def cmd_push(args):
+    if use_ftp(args):
+        return ftp_push(args, args.cia)
     preflight_report(args)
     flags = 0 if args.no_relaunch else FLAG_RELAUNCH
     if args.launch:
@@ -450,16 +462,189 @@ def request(args, cmd, argtext="", payload=b"", on_line=None, timeout=None):
     return last, lines
 
 
+# --- FTP fallback (the console's ftpd, port 5000): no dev server needed, no remote install ---------------
+FTP_CONNECT_S = 10.0
+FTP_DATA_S = 120.0
+FTP_TRIES = 3
+FTP_RETRY_GAP_S = 20.0  # ARP warm-up on the console: the first packets often get no answer
+FTP_NOTE = ("devupdate: FTP can only copy files. The install is NOT done: start FBI on the console and install\n"
+            "devupdate:   SD > 3ds > ttyd > queue > {name} (no game or boot code installs a queued game CIA).")
+
+
+def dev_server_up(args, timeout=FTP_CONNECT_S):
+    """True if the dev server port accepts a connection (refused and timeout both mean no)."""
+    try:
+        socket.create_connection((args.ip, args.port), timeout=timeout).close()
+        return True
+    except OSError:
+        return False
+
+
+def use_ftp(args):
+    """Resolves --transport once per args: dev -> False, ftp -> True, auto -> True only if the dev port is dead."""
+    if not hasattr(args, "ftp_port"):
+        return False  # a Namespace built by hand (self-test, mock consoles): dev server only
+    t = getattr(args, "transport", "auto") or "auto"
+    cached = getattr(args, "_use_ftp", None)
+    if cached is not None:
+        return cached
+    if t == "auto":
+        res = not dev_server_up(args)
+        if res:
+            print(f"devupdate: dev server {args.ip}:{args.port} does not answer; using FTP on port {args.ftp_port}")
+    else:
+        res = t == "ftp"
+    args._use_ftp = res
+    return res
+
+
+def ftp_path(args, remote):
+    parts = remote.split("/")
+    if ".." in parts:
+        raise RuntimeError(f"bad remote path {remote!r}")
+    if remote.startswith("@luma/"):
+        base, rel = "/luma/dumps", remote[6:]
+    elif remote.startswith("@/") or remote == "@":
+        base, rel = args.ftp_game_dir, remote[2:]
+    else:
+        base, rel = args.ftp_dir, remote
+    return (base.rstrip("/") + "/" + rel).rstrip("/") if rel else base
+
+
+def ftp_session(args, fn):
+    """Connects (10 s), logs in, runs fn(ftp); data transfers time out after 120 s. A connection error
+    (refused, timeout, reset) retries up to 3 times with a 20 s gap; an FTP reply error (550 ...) does not."""
+    last = None
+    for attempt in range(1, FTP_TRIES + 1):
+        ftp = ftplib.FTP()
+        try:
+            ftp.connect(args.ip, args.ftp_port, timeout=FTP_CONNECT_S)
+            ftp.timeout = FTP_DATA_S
+            ftp.sock.settimeout(FTP_DATA_S)
+            ftp.login(args.ftp_user, args.ftp_pass)
+            try:
+                return fn(ftp)
+            finally:
+                try:
+                    ftp.quit()
+                except Exception:
+                    ftp.close()
+        except (OSError, EOFError) as e:  # ftplib.Error (a reply code) is not caught: no retry
+            last = e
+            ftp.close()
+            if attempt < FTP_TRIES:
+                print(f"devupdate: FTP {args.ip}:{args.ftp_port}: {e}; retry {attempt + 1}/{FTP_TRIES} in {FTP_RETRY_GAP_S:g} s")
+                time.sleep(FTP_RETRY_GAP_S)
+    raise ConnectionError(f"no FTP connection to {args.ip}:{args.ftp_port}: {last}")
+
+
+def ftp_mkdirs(ftp, path):
+    cur = ""
+    for part in [p for p in path.split("/") if p]:
+        cur += "/" + part
+        try:
+            ftp.mkd(cur)
+        except ftplib.error_perm:
+            pass  # exists (or a real problem the next command reports)
+
+
+def ftp_size(ftp, path):
+    ftp.voidcmd("TYPE I")
+    return ftp.size(path)
+
+
+def ftp_put(args, local, remote):
+    """Uploads and checks the size on the card; returns the byte count. Raises RuntimeError on a mismatch."""
+    data = Path(local).read_bytes()
+    path = ftp_path(args, remote)
+
+    def run(ftp):
+        ftp_mkdirs(ftp, path.rsplit("/", 1)[0])
+        ftp.voidcmd("TYPE I")
+        import io
+        ftp.storbinary("STOR " + path, io.BytesIO(data), 65536)
+        got = ftp_size(ftp, path)
+        if got != len(data):
+            raise RuntimeError(f"size check failed for {path}: sent {len(data)}, console has {got}")
+        return len(data)
+
+    return ftp_session(args, run)
+
+
+def ftp_get(args, remote):
+    path = ftp_path(args, remote)
+
+    def run(ftp):
+        ftp.voidcmd("TYPE I")
+        chunks = []
+        ftp.retrbinary("RETR " + path, chunks.append, 65536)
+        return b"".join(chunks)
+
+    return ftp_session(args, run)
+
+
+def ftp_ls(args, remote=""):
+    """[(is_dir, size, name)] like files_ls."""
+    path = ftp_path(args, remote) if remote else args.ftp_dir
+
+    def run(ftp):
+        try:
+            return [(f.get("type") == "dir", int(f.get("size", 0)), n) for n, f in ftp.mlsd(path, ["type", "size"])
+                    if f.get("type") in ("file", "dir")]
+        except ftplib.error_perm as e:
+            if not str(e).startswith(("500", "501", "502", "202")):
+                raise
+        out = []  # no MLSD: parse LIST lines (unix style)
+        lines = []
+        ftp.retrlines("LIST " + path, lines.append)
+        for ln in lines:
+            p = ln.split(None, 8)
+            if len(p) == 9 and p[4].isdigit():
+                out.append((ln.startswith("d"), int(p[4]), p[8]))
+        return out
+
+    return ftp_session(args, run)
+
+
+def ftp_rm(args, remote):
+    path = ftp_path(args, remote)
+    return ftp_session(args, lambda ftp: ftp.delete(path))
+
+
+def ftp_push(args, cia):
+    """The push when only FTP works: upload and verify, never install. Returns the exit status (3 on success)."""
+    name = Path(cia).name
+    print(f"devupdate: FTP push of {cia} ({Path(cia).stat().st_size} bytes) to {args.ip}:{args.ftp_port}{args.ftp_dir}/{name}")
+    try:
+        n = ftp_put(args, cia, name)
+    except (RuntimeError, ConnectionError, ftplib.Error) as e:
+        print(f"devupdate: FTP upload failed: {e}")
+        return 2 if isinstance(e, ConnectionError) else 1
+    print(f"devupdate: uploaded {n} bytes, size verified on the console")
+    print(FTP_NOTE.format(name=name))
+    return 3
+
+
 def files_put(args, local, remote):
     data = Path(local).read_bytes()
     if not REL_RE.match(remote) or ".." in remote.split("/"):
         raise SystemExit(f"devupdate: bad remote name {remote!r} (letters, digits, . _ - + and /)")
+    if use_ftp(args):
+        try:
+            return "done", ftp_put(args, local, remote)
+        except (RuntimeError, ConnectionError, ftplib.Error) as e:
+            return f"error {e}", len(data)
     last, _ = request(args, "files", f"put {remote}", data)
     return last, len(data)
 
 
 def files_get(args, remote):
     """The file's bytes (CRC checked) or raises RuntimeError."""
+    if use_ftp(args):
+        try:
+            return ftp_get(args, remote)
+        except (ConnectionError, ftplib.Error) as e:
+            raise RuntimeError(str(e))
     got = {}
 
     def on_line(line, s, buf):
@@ -485,6 +670,11 @@ def files_get(args, remote):
 
 def files_ls(args, remote=""):
     """[(is_dir, size, name)] or raises RuntimeError."""
+    if use_ftp(args):
+        try:
+            return ftp_ls(args, remote)
+        except (ConnectionError, ftplib.Error) as e:
+            raise RuntimeError(str(e))
     last, lines = request(args, "files", f"ls {remote}".rstrip())
     if last != "done":
         raise RuntimeError(last)
@@ -531,7 +721,14 @@ def cmd_files(args):
         return 0
     status = 0
     for p in args.paths:
-        last, _ = request(args, "files", f"rm {p}")
+        if use_ftp(args):
+            try:
+                ftp_rm(args, p)
+                last = "done"
+            except (ConnectionError, ftplib.Error) as e:
+                last = f"error {e}"
+        else:
+            last, _ = request(args, "files", f"rm {p}")
         print(f"devupdate: rm {p}: {last}")
         status |= 0 if last == "done" else 1
     return status
@@ -1955,6 +2152,13 @@ def main():
     ap.add_argument("--port", type=int, default=None,
                     help="TCP port (default $DEVUPDATE_PORT or 5050; azahar-session start picks its slot's port)")
     ap.add_argument("--token", default="", help="shared secret, if the app set one")
+    ap.add_argument("--transport", choices=["auto", "dev", "ftp"], default=os.environ.get("DEVUPDATE_TRANSPORT", "auto"),
+                    help="push/files/log: the dev server, FTP (port 5000, no install), or auto: FTP only if the dev port is dead")
+    ap.add_argument("--ftp-port", type=int, default=5000)
+    ap.add_argument("--ftp-user", default="anonymous")
+    ap.add_argument("--ftp-pass", default="")
+    ap.add_argument("--ftp-dir", default="/3ds/ttyd/queue", help="the files folder on the card (what the dev server's files uses)")
+    ap.add_argument("--ftp-game-dir", default="/3ds/ttyd", help="what the '@/' prefix means over FTP")
     ap.add_argument("--timeout", type=float, default=30.0, help="seconds without an answer before giving up")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("ping", help="title ID, version, free space")
