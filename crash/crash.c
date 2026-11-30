@@ -7,15 +7,21 @@
  *   - Every thread installs the handler (threadOnException) on one shared
  *     16 KiB handler stack.
  *   - One report path (crash_report) serves exceptions, crash_fatal, the
- *     watchdog and svcBreak. It writes the [CRASH] lines, then shows a crash
- *     screen on both screens (what happened on top, the call chain on the
- *     bottom; drawn by the CPU into the frame buffers, never through the GPU)
+ *     watchdog and svcBreak. First it hands the process to the recovery
+ *     service (on_recovery: the updater's server, a thread of its own), then
+ *     it writes the [CRASH] lines, then shows a crash screen on both screens
+ *     (what happened on top, the call chain on the bottom; written by the CPU
+ *     into the frame buffers with fbtext, never through the GPU or stdio)
  *     until START or the timeout, runs the shutdown hooks and ends
  *     the process with svcExitProcess (svcBreak leaves a console frozen).
- *   - The watchdog thread ends the process if a report takes over 5 s
- *     before the screen is up (or the exit takes over 4.5 s). A second fault
- *     in the report ends the process at once; another thread's fault while
- *     a report runs just parks that thread.
+ *   - Without recovery the watchdog thread ends the process if a report takes
+ *     over 5 s before the screen is up (or the exit takes over 4.5 s), and a
+ *     second fault in the report ends it at once. With recovery a missed
+ *     deadline leaves the crashed thread where it is (the watchdog polls
+ *     START), the guard is off, and a second fault only parks its thread,
+ *     unless it is the recovery thread (crash_thread_essential). Another
+ *     thread's fault while a report runs always just parks that thread.
+ *   - A closed lid (APT sleep) is not a hang.
  *   - Azahar never calls the guest handler on a real fault, so the "self"
  *     test runs the handler directly with made-up registers.
  */
@@ -28,6 +34,7 @@
 #include <3ds.h>
 
 #include "ctrdk/crash.h"
+#include "ctrdk/fbtext.h"
 
 #define HANDLER_STACK_BYTES 0x4000
 #define STACK_PATTERN 0xA5A5A5A5u
@@ -36,6 +43,7 @@
 #define MAX_HOOKS 8
 #define REPORT_COPY_BYTES 16384
 #define TICKS_PER_MS (SYSCLOCK_ARM11 / 1000u)
+#define HANG_REPORT_PRIO 0x2C /* above the app's workers (0x30 .. 0x3F), below the guard (0x1A) */
 
 static u8 s_handler_stack[HANDLER_STACK_BYTES] __attribute__((aligned(8)));
 static CrashConfig s_cfg;
@@ -53,6 +61,8 @@ static volatile u32 s_wd_counter;
 typedef struct {
     u32 lo, hi;
     Handle handle;
+    u32 tid;
+    volatile u32 essential; /* crash_thread_essential: a fault here while recovery runs ends the process */
     char name[12];
 } StackRec;
 static StackRec s_stacks[MAX_THREADS];
@@ -72,6 +82,11 @@ static bool s_report_ok;
 static char s_report_copy[REPORT_COPY_BYTES];
 static u32 s_report_len;
 static volatile int s_recovery_exit; /* 1 exit, 2 exit through aptExit (chainload) */
+static volatile int s_recovery_on;   /* on_recovery took the process: a crash path must not end it */
+static volatile int s_waiting;       /* the crashed thread is in the crash screen's wait */
+static volatile int s_deadline_exit; /* the running deadline belongs to an exit (it ends the process) */
+static volatile int s_wd_takeover;   /* recovery: the crashed thread missed its deadline, the watchdog polls START */
+static volatile int s_apt_sleep;     /* the console sleeps (lid closed): no frames is not a hang */
 
 static u32 uptime_ms(void) { return (u32)((svcGetSystemTick() - s_boot_tick) / TICKS_PER_MS); }
 
@@ -190,6 +205,8 @@ void crash_thread_register(const char* name, unsigned size) {
     strncpy(r->name, name, sizeof(r->name) - 1);
     r->handle = 0;
     svcDuplicateHandle(&r->handle, CUR_THREAD_HANDLE);
+    r->tid = 0;
+    svcGetThreadId(&r->tid, CUR_THREAD_HANDLE);
     r->lo = (top + 512 - size) & ~3u;
     MemInfo mi;
     PageInfo pi;
@@ -213,6 +230,25 @@ void crash_thread_register(const char* name, unsigned size) {
     r->hi = hi; /* the real top is a little above this frame; set last: it marks the slot valid */
 }
 
+void crash_thread_essential(void) {
+    u32 tid = 0;
+    svcGetThreadId(&tid, CUR_THREAD_HANDLE);
+    for (int i = 0; i < s_nstacks && i < MAX_THREADS; i++) {
+        if (s_stacks[i].tid == tid) {
+            s_stacks[i].essential = 1;
+        }
+    }
+}
+
+static bool thread_essential(u32 tid) {
+    for (int i = 0; i < s_nstacks && i < MAX_THREADS; i++) {
+        if (s_stacks[i].tid == tid && s_stacks[i].essential) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static const StackRec* stack_of(u32 sp) {
     const StackRec* st = NULL;
     for (int i = 0; i < s_nstacks && i < MAX_THREADS; i++) {
@@ -221,6 +257,15 @@ static const StackRec* stack_of(u32 sp) {
         }
     }
     return st;
+}
+
+/* The copy handed to a recovery service (its "report" command sends it). */
+static void report_copy_add(const char* s, int n) {
+    if (s_report_len + (u32)n < sizeof(s_report_copy)) {
+        memcpy(s_report_copy + s_report_len, s, (size_t)n);
+        s_report_len += (u32)n;
+        s_report_copy[s_report_len] = '\0';
+    }
 }
 
 /* One report line to every output: the debugger, the app's sink, the
@@ -240,11 +285,7 @@ static void emit_line(const char* s, int n) {
             s_report_ok = write(s_report_fd, s, (size_t)n) == n;
         }
     }
-    if (s_report_len + (u32)n < sizeof(s_report_copy)) {
-        memcpy(s_report_copy + s_report_len, s, (size_t)n);
-        s_report_len += (u32)n;
-        s_report_copy[s_report_len] = '\0';
-    }
+    report_copy_add(s, n);
 }
 
 static void report_sync(void) {
@@ -288,6 +329,7 @@ void crash_exit_process(void) {
             s_report_fd = -1;
         }
         if (s_recovery_exit == 2) {
+            s_deadline_exit = 1;
             s_crash_ms = uptime_ms() | 1u; /* the watchdog times this: it ends the process if aptExit hangs */
             s_deadline_ms = (s_crash_ms + 4500u) | 1u;
             aptExit(); /* runs the chainloader set by the recovery service */
@@ -295,6 +337,19 @@ void crash_exit_process(void) {
     }
     svcExitProcess();
     for (;;) {
+    }
+}
+
+/* Who ends the process after a crash in recovery mode: the crash screen's wait (START, or the recovery's
+ * request), crash_recovery_exit when the crashed thread never got to that wait, or the watchdog's START
+ * poll. The first claim wins; the others park, so a chainload in progress is not cut short. */
+static volatile int s_exit_claim;
+static bool claim_exit(void) { return !__atomic_exchange_n(&s_exit_claim, 1, __ATOMIC_ACQ_REL); }
+
+static void park_forever(void) __attribute__((noreturn));
+static void park_forever(void) {
+    for (;;) {
+        svcSleepThread(1000000000LL);
     }
 }
 
@@ -309,12 +364,32 @@ void crash_wd_quiesce(void) {
 
 /* Ends the crash screen's wait. With no crash in progress (the updater's relaunch deadline: the app's own exit
  * path did not end the process, e.g. its game thread is stuck behind a hung GPU) there is no wait to end, so
- * this ends the process itself. */
+ * this ends the process itself; the same when the crashed thread has not reached the wait (it is stuck in a
+ * hook, a file write or the screen): recovery must not depend on it. */
 void crash_recovery_exit(bool chainload) {
     s_recovery_exit = chainload ? 2 : 1;
-    if (!s_in_crash) {
+    if (s_in_crash && s_waiting) {
+        for (int i = 0; i < 100 && !s_exit_claim; i++) {
+            svcSleepThread(10000000LL); /* the wait polls every 16 ms; it may be stuck in aptMainLoop: 1 s */
+        }
+    }
+    if (claim_exit()) {
         crash_exit_process();
     }
+}
+
+/* Hands the process to the recovery service (CrashConfig.on_recovery) once; true if it runs. From the crash
+ * report, or from the watchdog when the report never got there. Afterwards no crash path ends the process
+ * by itself (the guard is disarmed); only START, the recovery's own exit, or a fault of an essential thread. */
+static volatile int s_recovery_tried;
+static bool try_recovery(void) {
+    if (s_cfg.on_recovery != NULL && !__atomic_exchange_n(&s_recovery_tried, 1, __ATOMIC_ACQ_REL)) {
+        if (s_cfg.on_recovery(s_report_copy, s_cfg.user)) {
+            s_recovery_on = 1;
+            crash_guard_disarm();
+        }
+    }
+    return s_recovery_on != 0;
 }
 
 static CrashAppInfo s_info;
@@ -421,13 +496,19 @@ static int dump_threads(int stuck, u32* ctx_out) {
         if (r->hi == 0 || r->handle == 0 || (me >= r->lo && me <= r->hi)) {
             continue; /* not valid yet, or the thread running this dump */
         }
+        if (uptime_ms() - s_crash_ms > 2000u) {
+            crash_printf("[CRASH] thread dump stopped after 2 s (the report has a deadline)");
+            break;
+        }
         u32 ctx[64];
         memset(ctx, 0, sizeof(ctx));
         Result res = get_thread_context(ctx, r->handle);
         if (R_FAILED(res)) {
-            crash_printf("[CRASH] thread %s%s: svcGetThreadContext failed (%08lx)", r->name, i == stuck ? " (stuck)" : "",
-                         (unsigned long)res);
-            continue;
+            /* The console's kernel refuses it to a normal process (f8c007f4 for every thread on a New 3DS, 2026-11-30):
+             * one line, not one per thread (each line is a card write). */
+            crash_printf("[CRASH] thread %s%s: svcGetThreadContext failed (%08lx): no register dump of the threads",
+                         r->name, i == stuck ? " (stuck)" : "", (unsigned long)res);
+            break;
         }
         if (ctx[15] == 0 && ctx[13] == 0) {
             crash_printf("[CRASH] thread %s%s: svcGetThreadContext returned success but an empty context (not "
@@ -475,51 +556,87 @@ static const char* base_name(const char* path) {
     return b;
 }
 
-/* Both screens: what happened on top, the call chain at the bottom. Drawn by the CPU straight into the
- * libctru frame buffers (libctru consoles), then flushed and swapped: nothing goes through citro3d or the
- * GX queue, so a hung GPU cannot stop it. gfxInitDefault is a no-op while the app's gfx is up (the app's
- * GPU stack is left as it is: C3D_Fini and gfxExit wait for the GX queue and would hang on a hung GPU). */
+/* The call chain on the bottom screen, written by the CPU (fbtext): no stdio (a crashed thread may hold the
+ * stdout lock), no GSP request (a hung GPU can stall GSP). Needs the bottom screen in RGB565, as a libctru
+ * console leaves it; false otherwise (crash_screen_draw then uses a console in its bounded thread). */
+static volatile int s_bottom_cpu;
+static bool bottom_draw_cpu(void) {
+    FbText t;
+    if (!fbtext_begin(CTRDK_FB_BOTTOM, &t)) {
+        return false;
+    }
+    char line[48];
+    fbtext_clear(&t);
+    fbtext_line(&t, 0, "call chain (stack scan)", FBTEXT_TITLE);
+    int row = 1;
+    for (int i = 0; i < s_nchain && row < 29; i += 2, row++) {
+        if (i + 1 < s_nchain) {
+            snprintf(line, sizeof(line), "%08lx %08lx", (unsigned long)s_chain[i], (unsigned long)s_chain[i + 1]);
+        } else {
+            snprintf(line, sizeof(line), "%08lx", (unsigned long)s_chain[i]);
+        }
+        fbtext_line(&t, row, line, FBTEXT_NORMAL);
+    }
+    if (s_nchain == 0) {
+        fbtext_line(&t, row, "(none)", FBTEXT_DIM);
+    }
+    fbtext_flush(&t);
+    return true;
+}
+
+/* The top screen: what happened. consoleInit makes it a CPU frame buffer (RGB565, single-buffered; GSP
+ * requests, hence the bounded thread), then the text is written by the CPU as on the bottom.
+ * gfxInitDefault is a no-op while the app's gfx is up (the app's GPU stack is left as it is: C3D_Fini and
+ * gfxExit wait for the GX queue and would hang on a hung GPU). */
 static void crash_screen_draw(const CrashInfo* ci, bool recovery) {
     gfxInitDefault();
     gfxSet3D(false);
     consoleInit(GFX_TOP, &s_top_con);
-    consoleInit(GFX_BOTTOM, &s_bot_con);
-
-    consoleSelect(&s_top_con);
-    printf("%s crashed\nbuild %s\n\n", s_cfg.app_name != NULL ? s_cfg.app_name : "app",
-           s_info.build != NULL ? s_info.build : "?");
-    printf("%s%s%s\n", ci->kind, ci->detail[0] ? ": " : "", ci->detail);
-    printf("thread %s\n", ci->thread);
-    printf("pc %08lx  lr %08lx\n", (unsigned long)ci->pc, (unsigned long)ci->lr);
-    if (ci->is_exception) {
-        printf("far %08lx  fsr %08lx\n", (unsigned long)ci->far, (unsigned long)ci->fsr);
+    if (!s_bottom_cpu) {
+        consoleInit(GFX_BOTTOM, &s_bot_con); /* the bottom was not a CPU frame buffer: make it one */
+        s_bottom_cpu = bottom_draw_cpu();
     }
-    if (s_info.scene != NULL) {
-        printf("%s %s  frame %lu\n", s_info.scene_label != NULL ? s_info.scene_label : "scene", s_info.scene,
-               (unsigned long)s_wd_counter);
-    } else {
-        printf("frame %lu\n", (unsigned long)s_wd_counter);
-    }
-    if (s_cfg.report_path != NULL) {
-        printf("%s written: %s\n", base_name(s_cfg.report_path), s_report_ok ? "yes" : "no");
-    }
-    printf(recovery ? "\nrecovery: waiting for the PC\nSTART: exit\n" : "\nSTART: exit\n");
-
-    consoleSelect(&s_bot_con);
-    printf("call chain (stack scan)\n");
-    int rows = 0;
-    for (int i = 0; i < s_nchain && rows < 27; i += 2, rows++) {
-        if (i + 1 < s_nchain) {
-            printf("%08lx %08lx\n", (unsigned long)s_chain[i], (unsigned long)s_chain[i + 1]);
-        } else {
-            printf("%08lx\n", (unsigned long)s_chain[i]);
+    FbText t;
+    if (fbtext_begin(CTRDK_FB_TOP, &t)) {
+        char line[224]; /* the detail can be 199 characters: two rows are shown */
+        int r = 0;
+        fbtext_clear(&t);
+        snprintf(line, sizeof(line), "%s crashed", s_cfg.app_name != NULL ? s_cfg.app_name : "app");
+        fbtext_line(&t, r++, line, FBTEXT_ERROR);
+        snprintf(line, sizeof(line), "build %s", s_info.build != NULL ? s_info.build : "?");
+        fbtext_line(&t, r++, line, FBTEXT_NORMAL);
+        r++;
+        snprintf(line, sizeof(line), "%s%s%s", ci->kind, ci->detail[0] ? ": " : "", ci->detail);
+        fbtext_line(&t, r++, line, FBTEXT_TITLE);
+        if (strlen(line) > (size_t)t.cols) {
+            fbtext_line(&t, r++, line + t.cols, FBTEXT_TITLE);
         }
+        snprintf(line, sizeof(line), "thread %s", ci->thread);
+        fbtext_line(&t, r++, line, FBTEXT_NORMAL);
+        snprintf(line, sizeof(line), "pc %08lx  lr %08lx", (unsigned long)ci->pc, (unsigned long)ci->lr);
+        fbtext_line(&t, r++, line, FBTEXT_NORMAL);
+        if (ci->is_exception) {
+            snprintf(line, sizeof(line), "far %08lx  fsr %08lx", (unsigned long)ci->far, (unsigned long)ci->fsr);
+            fbtext_line(&t, r++, line, FBTEXT_NORMAL);
+        }
+        if (s_info.scene != NULL) {
+            snprintf(line, sizeof(line), "%s %s  frame %lu", s_info.scene_label != NULL ? s_info.scene_label : "scene",
+                     s_info.scene, (unsigned long)s_wd_counter);
+        } else {
+            snprintf(line, sizeof(line), "frame %lu", (unsigned long)s_wd_counter);
+        }
+        fbtext_line(&t, r++, line, FBTEXT_NORMAL);
+        if (s_cfg.report_path != NULL) {
+            snprintf(line, sizeof(line), "%s written: %s", base_name(s_cfg.report_path), s_report_ok ? "yes" : "no");
+            fbtext_line(&t, r++, line, FBTEXT_NORMAL);
+        }
+        r++;
+        if (recovery) {
+            fbtext_line(&t, r++, "recovery: the updater waits for the PC", FBTEXT_ACTIVE);
+        }
+        fbtext_line(&t, r++, "START: exit", FBTEXT_NORMAL);
+        fbtext_flush(&t);
     }
-    if (s_nchain == 0) {
-        printf("(none)\n");
-    }
-    fflush(stdout);
-    gfxFlushBuffers();
     gfxSwapBuffers(); /* no vblank wait: the system applies the swap at the next vblank */
 }
 
@@ -561,6 +678,7 @@ static bool crash_screen_draw_bounded(const CrashInfo* ci, bool recovery) {
 static void crash_screen_wait(bool recovery, bool apt) {
     int wait_s = s_cfg.screen_wait_seconds == 0 ? 300 : s_cfg.screen_wait_seconds;
     u64 start = svcGetSystemTick();
+    s_waiting = 1;
     for (;;) {
         if (apt && !aptMainLoop()) {
             break;
@@ -574,6 +692,10 @@ static void crash_screen_wait(bool recovery, bool apt) {
         }
         svcSleepThread(16666667LL);
     }
+    if (!claim_exit()) {
+        park_forever(); /* another thread (recovery, the watchdog) is ending the process */
+    }
+    s_deadline_exit = 1;
     s_deadline_ms = (uptime_ms() + 4500u) | 1u; /* the exit below must not hang the console */
 }
 
@@ -603,19 +725,34 @@ static void crash_report(CrashInfo* ci, int thread_dump_stuck) {
     s32 tid = -1;
     svcGetThreadId((u32*)&tid, CUR_THREAD_HANDLE);
     if (__atomic_exchange_n(&s_in_crash, 1, __ATOMIC_ACQ_REL)) {
-        if (tid == s_crash_tid) {
+        if (s_recovery_on && thread_essential((u32)tid)) {
+            /* the recovery service itself died: nobody serves the PC any more; end the process so the HOME
+             * Menu (or a supervisor) can start it again */
+            static const char m[] = "[CRASH] the recovery thread faulted, ending the process\n";
+            svcOutputDebugString(m, (int)sizeof(m) - 1);
+            crash_exit_process();
+        }
+        if (tid == s_crash_tid && !s_recovery_on) {
             crash_exit_process(); /* the report itself faulted */
         }
-        for (;;) {
-            svcSleepThread(1000000000LL); /* another thread's problem now: leave the screen to the first */
-        }
+        /* Another thread's fault, or the report's own while recovery runs: park it, the recovery server and
+         * the crash screen stay. */
+        park_forever();
     }
     s_crash_tid = tid;
     s_crash_ms = uptime_ms() | 1u;
+    s_deadline_exit = 0;
     s_deadline_ms = (s_crash_ms + 5000u) | 1u;
     crash_guard_arm("crash report", 15000);
     STAGE("report");
     s_report_len = 0;
+    s_report_copy[0] = '\0';
+    /* Recovery first: the updater server is a thread of its own, and nothing it needs is in the slow steps
+     * below (card writes, the thread dump, the hooks, the screen). It gets the report buffer, which fills as
+     * the report goes on. From here a missed deadline or a stuck step no longer ends the process. */
+    STAGE("recovery");
+    try_recovery();
+    STAGE("report");
     memset(&s_info, 0, sizeof(s_info));
     if (s_cfg.app_info != NULL) {
         s_cfg.app_info(&s_info, s_cfg.user);
@@ -658,29 +795,29 @@ static void crash_report(CrashInfo* ci, int thread_dump_stuck) {
             stack_scan(stack_of(ci->sp), ci->sp);
         }
     }
-    /* One sync of the report file, then the order that keeps a listener alive: hooks (the GPU and the console
-     * let go), the recovery service (needs no screen), and only then the screen, which is drawn on a thread of
-     * its own and waited for at most 2.5 s. The 5 s deadline covers everything up to the screen; the guard
-     * thread ends the process at 15 s if even that did not do it. */
+    /* One sync of the report file, then the hooks (the GPU and the console let go), then the screen: the
+     * bottom by the CPU at once, the top on a thread of its own, waited for at most 2.5 s. Without recovery
+     * the 5 s deadline covers everything up to the screen and the guard thread ends the process at 15 s if
+     * even that did not do it; with recovery a missed deadline only hands START to the watchdog thread. */
     bool apt = !thread_dump_stuck;
+    bool recovery = s_recovery_on != 0;
+    if (s_cfg.on_recovery != NULL) {
+        crash_printf(recovery ? "[CRASH] recovery mode: the updater server stays up until a restart, push or launch"
+                              : "[CRASH] recovery refused (the updater is not running)");
+    }
     STAGE("report sync");
     report_sync();
     STAGE("screen hooks");
     run_hooks(CRASH_STAGE_SCREEN);
-    bool recovery = false;
-    if (s_cfg.on_recovery != NULL) {
-        STAGE("recovery");
+    if (recovery) {
+        STAGE("audio hooks");
         run_hooks(CRASH_STAGE_REPORT_END);
-        crash_printf("[CRASH] recovery mode: the updater server stays up until a restart, push or launch");
-        recovery = s_cfg.on_recovery(s_report_copy, s_cfg.user);
-        if (!recovery) {
-            crash_printf("[CRASH] recovery refused");
-        }
     }
     /* "drawn" is logged only after the draw and the swap returned. */
     STAGE("screen");
     crash_printf("[CRASH] drawing the crash screen (CPU, frame buffers)");
-    bool drawn = crash_screen_draw_bounded(ci, s_cfg.on_recovery != NULL);
+    s_bottom_cpu = bottom_draw_cpu();
+    bool drawn = crash_screen_draw_bounded(ci, recovery);
     s_deadline_ms = 0; /* the screen is up (or given up): the watchdog stops timing the report */
     crash_guard_disarm();
     crash_printf(drawn ? "[CRASH] crash screen drawn" : "[CRASH] crash screen did not finish in 2.5 s, going on without it");
@@ -796,15 +933,41 @@ static void watchdog_main(void* arg) {
         if (s_wd_quit) {
             return;
         }
+        if (s_wd_takeover) {
+            /* Recovery mode with a crashed thread that never reached its wait: START still ends the process. */
+            hidScanInput();
+            if ((hidKeysDown() & KEY_START) && claim_exit()) {
+                static const char m[] = "[CRASH] watchdog: START in recovery mode, ending the process\n";
+                svcOutputDebugString(m, (int)sizeof(m) - 1);
+                s_deadline_exit = 1;
+                s_deadline_ms = (uptime_ms() + 4500u) | 1u;
+                crash_exit_process();
+            }
+        }
         u32 started = s_crash_ms;
         if (started) {
             u32 dl = s_deadline_ms;
+            if (dl && (s32)(uptime_ms() - dl) >= 0 && !s_deadline_exit && try_recovery()) {
+                /* The report missed its deadline, but the updater's recovery server runs on its own thread:
+                 * keep the process. The crashed thread stays where it is; START is polled here. (A report
+                 * thread that never even got to the hand-over is handed over from here.) */
+                s_deadline_ms = 0;
+                s_wd_takeover = 1;
+                char m[160];
+                int n = snprintf(m, sizeof(m), "[CRASH] watchdog: the crash handler did not finish in time (stage %s); "
+                                 "recovery keeps the process\n", s_stage);
+                n = n < (int)sizeof(m) ? n : (int)sizeof(m) - 1;
+                svcOutputDebugString(m, n);
+                report_copy_add(m, n); /* no card write here: the card may be what the crashed thread waits for */
+                continue;
+            }
             if (dl && (s32)(uptime_ms() - dl) >= 0) {
                 /* The stage first, to the debugger only (no I/O that could hang); the guard thread ends the
                  * process 2.5 s later if this exit path hangs too. */
-                char m[96];
+                char m[160];
                 int n = snprintf(m, sizeof(m), "[CRASH] watchdog: the crash handler did not finish in time (stage %s), ending the process\n",
                                  s_stage);
+                n = n < (int)sizeof(m) ? n : (int)sizeof(m) - 1;
                 svcOutputDebugString(m, n);
                 crash_guard_arm("watchdog deadline", 2500);
                 emit_line(m, n);
@@ -825,7 +988,7 @@ static void watchdog_main(void* arg) {
         }
         /* Not armed before the first frame; a suspended app (HOME Menu,
          * sleep) and a hold (saving) are not hangs. */
-        if (s_cfg.watchdog_seconds <= 0 || now == 0 || now != last || s_wd_hold || !aptIsActive()) {
+        if (s_cfg.watchdog_seconds <= 0 || now == 0 || now != last || s_wd_hold || !aptIsActive() || s_apt_sleep) {
             last = now;
             last_alive = alive;
             stalled = 0;
@@ -849,11 +1012,18 @@ static void watchdog_main(void* arg) {
         s_wd_stalled_s = stalled;
         s_crash_ms = uptime_ms() | 1u; /* the report below is timed from here */
         s_deadline_ms = (s_crash_ms + 5000u) | 1u;
-        Thread t = threadCreate(hang_report_main, NULL, 16 * 1024, 0x3F, 1, false);
+        /* Above the app's worker priorities (0x30 and below): a core-1 thread that spins must not starve the
+         * report (on the console the old 0x3F report took over 5 s for a dozen lines and was ended). */
+        Thread t = threadCreate(hang_report_main, NULL, 16 * 1024, HANG_REPORT_PRIO, 1, false);
         if (t == NULL) {
-            t = threadCreate(hang_report_main, NULL, 16 * 1024, 0x3F, 0, false);
+            t = threadCreate(hang_report_main, NULL, 16 * 1024, HANG_REPORT_PRIO, 0, false);
         }
         if (t == NULL) {
+            if (try_recovery()) {
+                s_deadline_ms = 0;
+                s_wd_takeover = 1;
+                continue;
+            }
             crash_exit_process();
         }
     }
@@ -949,7 +1119,24 @@ void crash_setup(const CrashConfig* cfg) {
     crash_install_handler();
 }
 
+/* A closed lid stops the game's frames (no vblank) while the watchdog thread keeps running: on the console
+ * (2026-11-30) a 60 s sleep was reported as a hang and the process ended. */
+static aptHookCookie s_apt_cookie;
+static void apt_hook(APT_HookType type, void* param) {
+    (void)param;
+    if (type == APTHOOK_ONSLEEP) {
+        s_apt_sleep = 1;
+    } else if (type == APTHOOK_ONWAKEUP) {
+        s_apt_sleep = 0;
+    }
+}
+
 void crash_start(void) {
+    static bool hooked;
+    if (!hooked) {
+        hooked = true;
+        aptHook(&s_apt_cookie, apt_hook, NULL);
+    }
     if (s_wd_thread == NULL) {
         s_wd_thread = threadCreate(watchdog_main, NULL, 8 * 1024, 0x3F, 1, false);
         if (s_wd_thread == NULL) {

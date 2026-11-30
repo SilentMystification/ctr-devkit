@@ -78,11 +78,14 @@ typedef struct {
     /* true: svcBreak is turned into a report (needs -Wl,--wrap=svcBreak).
      * false: a wrapped svcBreak goes to the real one. */
     bool wrap_svcbreak;
-    /* After the report and the crash screen are up: hand the process to a
-     * recovery service (devupdate_enter_recovery). Return true if it took
-     * over; the crashing thread then shows "recovery: waiting for the PC"
-     * and waits for START or crash_recovery_exit(). NULL or false: the
-     * normal screen wait and exit. */
+    /* First thing in a report, before any card write, the thread dump, the hooks or the screen: hand the
+     * process to a recovery service (devupdate_enter_recovery). report is the report text, which keeps
+     * filling while the report runs. Return true if it took over; from then on no crash path ends the
+     * process by itself: a missed report deadline leaves the crashed thread where it is (the watchdog
+     * thread then polls START), the guard is disarmed, a second fault only parks its thread (except on a
+     * crash_thread_essential thread). The crash screen says "recovery: the updater waits for the PC" and
+     * the crashed thread waits for START or crash_recovery_exit(). Must only signal (no I/O, no locks).
+     * NULL or false: the normal screen wait and exit. */
     bool (*on_recovery)(const char* report, void* user);
     void* user;
     /* Self tests (the app reads its own switches and fills these):
@@ -113,6 +116,9 @@ void crash_start(void);
 void crash_thread_register(const char* name, unsigned stack_bytes);
 /* Installs the handler on the calling thread only (no registry entry). */
 void crash_install_handler(void);
+/* The calling (registered) thread is the recovery service itself: a fault on it while recovery runs ends
+ * the process (nobody would serve the PC any more); a fault on any other thread then only parks it. */
+void crash_thread_essential(void);
 
 /* Up to 8 hooks per stage. */
 void crash_add_shutdown_hook(CrashStage stage, void (*fn)(void* user), void* user, int order);

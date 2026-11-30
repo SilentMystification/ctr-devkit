@@ -59,10 +59,106 @@ typedef struct {
 typedef enum {
     DEVUPDATE_PH_RECEIVING = 1, /* a CIA is arriving: done and total are bytes */
     DEVUPDATE_PH_CHECKING,      /* the CRC32 of the whole payload */
-    DEVUPDATE_PH_INSTALLING,    /* AM_FinishCiaInstall (the commit) */
+    DEVUPDATE_PH_INSTALLING,    /* AM writes from the staged copy, or AM_FinishCiaInstall (the commit) */
     DEVUPDATE_PH_RELAUNCHING,   /* the next launch is set; the process ends next. text: its switches */
-    DEVUPDATE_PH_ERROR          /* the update stopped; text says why; on_resume follows */
+    DEVUPDATE_PH_ERROR,         /* the request stopped; text says why; on_resume follows after a push */
+    DEVUPDATE_PH_STEP,          /* a step began or ended (devupdate_progress has the list); text: its name */
+    DEVUPDATE_PH_DONE           /* the request ended without a relaunch */
 } DevUpdatePhase;
+
+/* ---- Progress model ----
+ * The library records every step a request really goes through (connection, the app's own steps such as the
+ * game pause, receiving, the CRC check, the staging on the SD card, the AM install and commit, files and
+ * queue commands, recovery mode, the relaunch) with its time, and the main stages of the request with the
+ * current one. devupdate_format turns that into text lines for a progress screen. Written and read on the
+ * server or recovery thread (on_status runs there). */
+#define DEVUPDATE_STEP_NAME 30
+#define DEVUPDATE_STEP_NOTE 20
+#define DEVUPDATE_STEPS_KEPT 16 /* finished steps kept, the oldest are dropped */
+#define DEVUPDATE_MAIN_MAX 4
+
+typedef enum { DEVUPDATE_ST_PENDING = 0, DEVUPDATE_ST_ACTIVE, DEVUPDATE_ST_DONE, DEVUPDATE_ST_FAILED } DevUpdateState;
+
+typedef enum {
+    DEVUPDATE_REQ_NONE = 0,
+    DEVUPDATE_REQ_PUSH,
+    DEVUPDATE_REQ_RESTART,
+    DEVUPDATE_REQ_LAUNCH,
+    DEVUPDATE_REQ_FILES,
+    DEVUPDATE_REQ_QUEUE,
+    DEVUPDATE_REQ_PING,
+    DEVUPDATE_REQ_REPORT,
+    DEVUPDATE_REQ_RECOVERY, /* recovery mode starting (no PC request) */
+    DEVUPDATE_REQ_QUEUE_RUN /* a queue entry ended: the library relaunches for the next */
+} DevUpdateRequest;
+
+typedef struct {
+    char name[DEVUPDATE_STEP_NAME];
+    char note[DEVUPDATE_STEP_NOTE]; /* "4.68 MB", "rc d8a083fa", "" */
+    uint32_t ms;                    /* how long it took (running: so far, at the last update) */
+    uint8_t state;                  /* DevUpdateState */
+} DevUpdateStep;
+
+typedef struct {
+    uint32_t seq;      /* changes on every update */
+    uint8_t request;   /* DevUpdateRequest of the request being shown */
+    bool active;       /* the request is still running */
+    bool recovery;     /* recovery mode (after a crash) */
+    bool staged;       /* push through the SD card (--stage) */
+    char peer[20];     /* the PC's address, "" if none */
+    char incoming[40]; /* the PC tool's version text of the pushed build, "" if none */
+    /* the request's main stages ("Receive CIA", "Install CIA", "Restart game"), in order */
+    uint8_t nmain;
+    const char* main_name[DEVUPDATE_MAIN_MAX];
+    uint8_t main_state[DEVUPDATE_MAIN_MAX];
+    uint32_t main_ms[DEVUPDATE_MAIN_MAX];
+    /* the running step (cur.state ACTIVE) or the last one, with byte progress when bytes is set */
+    DevUpdateStep cur;
+    bool bytes;
+    uint32_t done, total, rate_kib_s;
+    uint32_t spin; /* advances on each received chunk, at most about 8 times a second */
+    /* finished steps, oldest first */
+    uint8_t nsteps;
+    DevUpdateStep steps[DEVUPDATE_STEPS_KEPT];
+    /* the failure (err_code 0: none) */
+    int err_code;
+    int32_t err_rc;
+    uint32_t err_at;
+    char err_stage[20];
+    char err_text[64];
+} DevUpdateProgress;
+
+/* Line kinds from devupdate_format (the same order as FbTextKind in ctrdk/fbtext.h). */
+typedef enum {
+    DEVUPDATE_LINE_NORMAL = 0,
+    DEVUPDATE_LINE_DIM,
+    DEVUPDATE_LINE_TITLE,
+    DEVUPDATE_LINE_ACTIVE,
+    DEVUPDATE_LINE_DONE,
+    DEVUPDATE_LINE_ERROR
+} DevUpdateLineKind;
+
+typedef struct {
+    const char* title;   /* "TTYD 3DS updater" */
+    const char* build;   /* the running build ("#745 457015be"), NULL = none */
+    const char* footer;  /* the last row ("dev server 192.168.8.221:5050"), NULL = none */
+} DevUpdateFormatInfo;
+
+const DevUpdateProgress* devupdate_progress(void);
+/* The whole screen as rows lines of cols characters (cols <= 64, NUL-terminated, not padded) in
+ * lines[row * (cols + 1)], with a DevUpdateLineKind per row in kinds. Returns rows. */
+int devupdate_format(const DevUpdateProgress* p, const DevUpdateFormatInfo* info, char* lines, uint8_t* kinds,
+                     int cols, int rows);
+/* "1.23 / 4.68 MB" (or KiB below 1 MiB); total 0: just done. */
+void devupdate_fmt_bytes(char* out, size_t n, uint32_t done, uint32_t total);
+/* "[#######-------]  45%" in width characters. */
+void devupdate_fmt_bar(char* out, size_t n, int width, uint32_t done, uint32_t total);
+/* One of - \ | / for a spin count. */
+char devupdate_spinner(uint32_t spin);
+/* An app's own steps inside a request (on_begin: "pause game"; on_ready: "wait for save write"): begin
+ * ends a running step as done first. Server or recovery thread only (the callbacks run there). */
+void devupdate_step_begin(const char* name);
+void devupdate_step_end(bool ok, const char* note);
 
 typedef struct {
     uint16_t port;          /* 0 = 5050 */
@@ -76,16 +172,23 @@ typedef struct {
     const char* report_path; /* the app's crash report file (ctrdk crash: report_path): "report" sends its tail when no
                                 crash of this run left an in-memory report (a crash that never reached recovery, or the
                                 launch after one); NULL = none */
-    int recovery_net_seconds;    /* recovery ends the process if the network is not up in time; 0 = 30 */
+    int recovery_net_seconds;    /* recovery ends the process if the network is not up in time; 0 = 30, negative =
+                                    wait for it forever (the crash screen's START still ends the process) */
     uint32_t soc_buffer_size;    /* 0 = 0x80000; reserved at start if the app has not set up sockets */
 
     /* A push or restart begins: pause the app at a safe point, quiet audio. */
     void (*on_begin)(void* user);
     void (*on_progress)(uint32_t done, uint32_t total, void* user);
-    /* Phase changes, and during RECEIVING about every 64 KiB or 100 ms. Called on the server thread
-     * between on_begin and on_resume (or the relaunch), so an app may draw a progress screen there.
-     * text is NULL or a short message that is only valid during the call. NULL: not called. */
+    /* Every change of the progress model (devupdate_progress): steps, phases, and while bytes move at most
+     * about 8 times a second. Called on the server thread, or on the recovery thread in recovery mode
+     * (devupdate_in_recovery: draw with the CPU only then, e.g. ctrdk/fbtext.h; the GPU may be hung). Also
+     * for requests that do not hold the app (ping, files, queue), outside on_begin/on_resume. text is NULL
+     * or a short message that is only valid during the call. NULL: not called. */
     void (*on_status)(DevUpdatePhase phase, uint32_t done, uint32_t total, const char* text, void* user);
+    /* At the start of the server and the recovery thread ("du-server", "du-recovery"), on that thread: the
+     * app registers it with its crash handler (crash_thread_register; the recovery thread is the one that
+     * must not die: crash_thread_essential). NULL: not called. */
+    void (*on_thread)(const char* name, void* user);
     /* Installed (or restart): let running saves finish, close files. true =
      * relaunch now; false = the app calls devupdate_relaunch() later. */
     bool (*on_ready)(void* user);

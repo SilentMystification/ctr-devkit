@@ -30,6 +30,22 @@ void du_hand_over(int fd, bool self, uint64_t tid, const char* args, bool recove
 void du_recovery_exit(bool relaunch) __attribute__((noreturn));
 bool du_relaunch_requested(void); /* the relaunch of this title is under way */
 
+void du_notify(int phase, uint32_t done, uint32_t total, const char* text); /* on_status */
+
+/* view.c: the progress model (devupdate_progress). One request at a time is shown; finished steps stay. */
+DevUpdateProgress* du_view(void);
+void du_view_request(int req, bool recovery, const char* peer); /* a new request (DevUpdateRequest) */
+void du_view_incoming(const char* version);
+void du_view_plan(int n, const char* const* names); /* its main stages (static strings) */
+void du_view_main(int i);                           /* stage i runs now: the ones before it are done */
+void du_view_step(const char* fmt, ...) __attribute__((format(printf, 1, 2))); /* a step begins */
+void du_view_bytes(uint32_t done, uint32_t total, int phase); /* byte progress of the running step */
+void du_view_end(bool ok, const char* fmt, ...) __attribute__((format(printf, 2, 3))); /* it ends (note) */
+void du_view_event(bool ok, const char* note, const char* fmt, ...) __attribute__((format(printf, 3, 4)));
+void du_view_fail(int code, const char* stage, uint32_t at, int32_t rc, const char* text);
+void du_view_error_line(const char* line, size_t n); /* every reply line: "error ..." fails the request */
+void du_view_finish(void);                           /* the request ended without a relaunch */
+
 /* files.c: the store (callbacks or stdio) and the files command. */
 bool du_files_enabled(void);
 bool du_files_ro_enabled(void);  /* files_ro_dir is set */

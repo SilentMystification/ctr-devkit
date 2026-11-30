@@ -450,9 +450,14 @@ static void complete(const char* result, const char* detail, bool recovery, cons
     du_store_flush();
     svcSleepThread(1200000000LL); /* the log writer sends the lines above to the PC */
     if (recovery) {
+        du_view_step("queue: entry %d ended (crash)", s_n);
         du_set_next(true, 0, args);
         du_recovery_exit(true);
     }
+    static const char* const k_plan[] = {"Restart game"};
+    du_view_request(DEVUPDATE_REQ_QUEUE_RUN, false, NULL);
+    du_view_event(true, result, "queue: entry %d ended", s_n);
+    du_view_plan(1, k_plan);
     du_begin(false);
     du_hand_over(-1, true, 0, args, false);
 }

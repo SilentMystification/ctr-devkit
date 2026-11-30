@@ -167,6 +167,7 @@ static void send_line(int fd, const char* fmt, ...) {
         n = (int)sizeof(buf) - 2;
     }
     buf[n++] = '\n';
+    du_view_error_line(buf, (size_t)n);
     send_all(fd, buf, (size_t)n);
 }
 
@@ -375,6 +376,10 @@ static void status(DevUpdatePhase phase, u32 done, u32 total, const char* text) 
     }
 }
 
+void du_notify(int phase, uint32_t done, uint32_t total, const char* text) {
+    status((DevUpdatePhase)phase, done, total, text);
+}
+
 static volatile bool s_busy; /* between begin and resume: the update holds the app */
 
 bool devupdate_busy(void) { return s_busy; }
@@ -382,11 +387,12 @@ bool devupdate_busy(void) { return s_busy; }
 static void begin(bool recovery) {
     s_busy = true;
     if (!recovery && s_cfg.on_begin != NULL) {
-        s_cfg.on_begin(s_cfg.user);
+        s_cfg.on_begin(s_cfg.user); /* the app adds its own steps (pause, audio) from there */
     }
 }
 
 static void resume(bool recovery) {
+    du_view_finish(); /* no-op after a failure: the failure stays on the screen */
     if (!recovery && s_cfg.on_resume != NULL) {
         s_cfg.on_resume(s_cfg.user);
     }
@@ -406,7 +412,16 @@ static void hand_over(int fd, bool self, u64 tid, const char* args, bool recover
         args = with_from;
     }
     set_next(self, tid, args);
+    /* A crash during the request moved the process into recovery mode: the app's exit path is gone (its game
+     * thread crashed or hangs), so recovery's exit does the relaunch. */
+    recovery = recovery || s_recovery;
+    du_view_main(du_view()->nmain > 0 ? du_view()->nmain - 1 : 0); /* the last main stage is the hand-over */
     if (recovery) {
+        if (self) {
+            du_view_step("restart game (recovery exit)");
+        } else {
+            du_view_step("start title %016llx", (unsigned long long)tid);
+        }
         if (fd >= 0) {
             send_line(fd, self ? "relaunching" : "launching %016llx", (unsigned long long)tid);
             send_line(fd, "done");
@@ -417,6 +432,8 @@ static void hand_over(int fd, bool self, u64 tid, const char* args, bool recover
     }
     bool now = s_cfg.on_ready != NULL ? s_cfg.on_ready(s_cfg.user) : true;
     if (!now) {
+        du_view_event(true, "", "relaunch deferred by the app");
+        du_view_finish();
         if (fd >= 0) {
             send_line(fd, "relaunch deferred");
             send_line(fd, "done");
@@ -440,6 +457,11 @@ static void hand_over(int fd, bool self, u64 tid, const char* args, bool recover
     }
     log_msg(2, "devupdate: relaunch requested (%s, args \"%s\")", self ? "this title" : "another title",
             s_next_args + ARG_PREFIX_LEN);
+    if (self) {
+        du_view_step("restart game (app relaunch)"); /* the app ends and APT starts this title again */
+    } else {
+        du_view_step("start title %016llx", (unsigned long long)tid);
+    }
     status(DEVUPDATE_PH_RELAUNCHING, 0, 0, s_next_args + ARG_PREFIX_LEN);
     s_relaunch_req = true;
     if (s_cfg.on_relaunch != NULL) {
@@ -491,10 +513,9 @@ enum { PUMP_OK = 0, PUMP_SLEEP = -2, PUMP_CLOSED = -4, PUMP_TIMEOUT = -1, PUMP_S
  * offset reached, *crc the running CRC. */
 static int pump_socket(int fd, u32 size, Sink* k, bool (*sink)(Sink*, u32, const u8*, u32), u32* done, u32* crc) {
     u32 next_report = 1u << 20;
-    u64 last_status = 0;
     *done = 0;
     *crc = 0xFFFFFFFFu;
-    status(DEVUPDATE_PH_RECEIVING, 0, size, NULL);
+    du_view_bytes(0, size, DEVUPDATE_PH_RECEIVING);
     while (*done < size) {
         u32 want = size - *done < CHUNK ? size - *done : CHUNK;
         int r = recv_fill(fd, s_buf, want);
@@ -513,20 +534,16 @@ static int pump_socket(int fd, u32 size, Sink* k, bool (*sink)(Sink*, u32, const
         if (s_cfg.on_progress != NULL) {
             s_cfg.on_progress(*done, size, s_cfg.user);
         }
-        u64 now = svcGetSystemTick();
-        if (*done == size || now - last_status >= SYSCLOCK_ARM11 / 10) {
-            last_status = now;
-            status(DEVUPDATE_PH_RECEIVING, *done, size, NULL);
-        }
+        du_view_bytes(*done, size, DEVUPDATE_PH_RECEIVING); /* each chunk; on_status at most ~8 times a second */
     }
     return PUMP_OK;
 }
 
 /* Staged CIA: reads the file in chunks, into the sink (AM) or just for the CRC (sink NULL). */
 static int pump_file(FILE* f, u32 size, Sink* k, u32* done, u32* crc, DevUpdatePhase phase) {
-    u64 last_status = 0;
     *done = 0;
     *crc = 0xFFFFFFFFu;
+    du_view_bytes(0, size, phase);
     while (*done < size) {
         u32 want = size - *done < CHUNK ? size - *done : CHUNK;
         if (fread(s_buf, 1, want, f) != want) {
@@ -537,11 +554,7 @@ static int pump_file(FILE* f, u32 size, Sink* k, u32* done, u32* crc, DevUpdateP
             return PUMP_SINK;
         }
         *done += want;
-        u64 now = svcGetSystemTick();
-        if (*done == size || now - last_status >= SYSCLOCK_ARM11 / 10) {
-            last_status = now;
-            status(phase, *done, size, NULL);
-        }
+        du_view_bytes(*done, size, phase);
     }
     return PUMP_OK;
 }
@@ -549,7 +562,7 @@ static int pump_file(FILE* f, u32 size, Sink* k, u32* done, u32* crc, DevUpdateP
 /* One failed push: the status screen, the reply line (error code, what failed, the AM or store result
  * and the stage), and the log. The install is already cancelled and the old install is untouched. */
 static void push_fail(int fd, int code, const char* stage, u32 at, Result rc, const char* what) {
-    status(DEVUPDATE_PH_ERROR, at, 0, what);
+    du_view_fail(code, stage, at, rc, what);
     send_line(fd, "error %d %s: stage=%s at=%lu rc=%08lx (install cancelled, old install kept)", code, what, stage,
               (unsigned long)at, (unsigned long)rc);
     log_msg(0, "devupdate: push failed: %s, stage %s, at %lu, rc %08lx", what, stage, (unsigned long)at,
@@ -588,11 +601,14 @@ static FILE* stage_receive(int fd, const Header* h, char* path, size_t path_n) {
     du_files_mkdirs("stage.cia");
     Sink k = {0, part, 0};
     send_line(fd, "staging %lu", (unsigned long)h->size);
+    du_view_step("SD: create staging file");
     if (!sink_store(&k, 0, s_buf, 0)) { /* creates or empties it */
         push_fail(fd, 17, "stage-create", 0, k.rc, "cannot create the staging file");
         return NULL;
     }
+    du_view_end(true, NULL);
     u32 done, crc;
+    du_view_step("receive CIA -> SD");
     int pr = pump_socket(fd, h->size, &k, sink_store, &done, &crc);
     if (pr != PUMP_OK) {
         du_store_remove(part);
@@ -600,11 +616,17 @@ static FILE* stage_receive(int fd, const Header* h, char* path, size_t path_n) {
         return NULL;
     }
     crc = ~crc;
+    char size_note[DEVUPDATE_STEP_NOTE];
+    devupdate_fmt_bytes(size_note, sizeof(size_note), h->size, 0);
+    du_view_end(true, "%s", size_note);
+    du_view_step("verify CRC (received)");
     if (crc != h->crc) {
         du_store_remove(part);
         crc_fail(fd, "stage-receive", done, crc, h->crc);
         return NULL;
     }
+    du_view_end(true, "%08lx", (unsigned long)crc);
+    du_view_step("SD: flush + rename");
     du_store_flush();
     if (du_store_rename(part, path) != 0) {
         du_store_remove(part);
@@ -612,6 +634,8 @@ static FILE* stage_receive(int fd, const Header* h, char* path, size_t path_n) {
         return NULL;
     }
     du_store_flush();
+    du_view_end(true, NULL);
+    du_view_step("SD: read back + verify CRC");
     status(DEVUPDATE_PH_CHECKING, 0, h->size, NULL);
     FILE* f = fopen(path, "rb");
     if (f == NULL) {
@@ -627,6 +651,7 @@ static FILE* stage_receive(int fd, const Header* h, char* path, size_t path_n) {
         crc_fail(fd, "stage-verify", done, crc, h->crc);
         return NULL;
     }
+    du_view_end(true, "%08lx", (unsigned long)crc);
     fseek(f, 0, SEEK_SET);
     send_line(fd, "staged %lu crc %08lx", (unsigned long)h->size, (unsigned long)crc);
     log_msg(2, "devupdate: staged %lu bytes on the card, crc ok", (unsigned long)h->size);
@@ -658,32 +683,52 @@ static void do_push(int fd, const Header* h, const char* args, bool recovery) {
     send_line(fd, "ok receiving %lu", (unsigned long)h->size);
     log_msg(2, "devupdate: receiving %lu bytes for %016llx%s", (unsigned long)h->size, (unsigned long long)h->title_id,
             stage ? " (staged on the card)" : "");
+    /* The main stages, as this request asks for them; the hand-over only if a relaunch or a launch follows. */
+    const char* plan[3];
+    int nplan = 0;
+    plan[nplan++] = stage ? "Receive CIA to SD" : "Receive CIA";
+    plan[nplan++] = stage ? "Install CIA from SD" : "Install CIA";
+    if (h->flags & FLAG_LAUNCH) {
+        plan[nplan++] = h->title_id == s_title_id ? "Restart game" : "Start title";
+    } else if (h->flags & FLAG_RELAUNCH) {
+        plan[nplan++] = "Restart game";
+    }
+    du_view()->staged = stage;
+    du_view_plan(nplan, plan);
     begin(recovery);
+    du_view_main(0);
     FILE* sf = NULL;
     char spath[200] = "";
+    char size_note[DEVUPDATE_STEP_NOTE];
+    devupdate_fmt_bytes(size_note, sizeof(size_note), h->size, 0);
     if (stage) {
         sf = stage_receive(fd, h, spath, sizeof(spath));
         if (sf == NULL) {
             resume(recovery);
             return;
         }
+        du_view_main(1);
     }
     Handle cia = 0;
     Sink k = {0, NULL, 0};
     u32 done = 0, crc = 0;
     int pr;
+    du_view_step("AM: start CIA install");
     Result rc = AM_StartCiaInstall(MEDIATYPE_SD, &cia);
     if (R_FAILED(rc)) {
         push_fail(fd, 13, "am-start", 0, rc, "AM_StartCiaInstall failed");
         goto fail_cleanup;
     }
+    du_view_end(true, NULL);
     k.cia = cia;
     if (stage) {
+        du_view_step("AM: write CIA from SD");
         status(DEVUPDATE_PH_INSTALLING, 0, h->size, NULL);
         pr = pump_file(sf, h->size, &k, &done, &crc, DEVUPDATE_PH_INSTALLING);
         fclose(sf);
         sf = NULL;
     } else {
+        du_view_step("receive CIA -> AM");
         pr = pump_socket(fd, h->size, &k, sink_am, &done, &crc);
     }
     if (pr != PUMP_OK) {
@@ -692,23 +737,31 @@ static void do_push(int fd, const Header* h, const char* args, bool recovery) {
         log_msg(0, "devupdate: transfer failed (%d) after %lu bytes, install cancelled", pr, (unsigned long)done);
         goto fail_cleanup;
     }
+    du_view_end(true, "%s", size_note);
+    du_view_main(1); /* the bytes are in AM: the install proper (check and commit) */
     crc = ~crc;
+    du_view_step("verify CRC");
     status(DEVUPDATE_PH_CHECKING, done, h->size, NULL);
     if (crc != h->crc) {
         AM_CancelCIAInstall(cia);
         crc_fail(fd, "crc", done, crc, h->crc);
         goto fail_cleanup;
     }
+    du_view_end(true, "%08lx", (unsigned long)crc);
     send_line(fd, "installing");
+    du_view_step("AM: finish install + commit");
     status(DEVUPDATE_PH_INSTALLING, done, h->size, NULL);
     rc = AM_FinishCiaInstall(cia); /* moves the handle to AM: nothing to cancel after this, a failed commit leaves the old install */
     if (R_FAILED(rc)) {
         push_fail(fd, 18, "am-commit", done, rc, "AM_FinishCiaInstall failed");
         goto fail_cleanup;
     }
+    du_view_end(true, NULL);
     if (stage) {
+        du_view_step("SD: remove staged copy");
         du_store_remove(spath);
         du_store_flush();
+        du_view_end(true, NULL);
     }
     send_line(fd, "installed %016llx", (unsigned long long)h->title_id);
     log_msg(2, "devupdate: installed %016llx", (unsigned long long)h->title_id);
@@ -786,12 +839,27 @@ static bool token_ok(const char* got) {
     return s_cfg.token == NULL || diff == 0;
 }
 
-static void handle_client(int fd, bool recovery) {
+static int request_of(u16 cmd) {
+    switch (cmd) {
+    case CMD_PING: return DEVUPDATE_REQ_PING;
+    case CMD_PUSH: return DEVUPDATE_REQ_PUSH;
+    case CMD_RESTART: return DEVUPDATE_REQ_RESTART;
+    case CMD_REPORT: return DEVUPDATE_REQ_REPORT;
+    case CMD_LAUNCH: return DEVUPDATE_REQ_LAUNCH;
+    case CMD_FILES: return DEVUPDATE_REQ_FILES;
+    case CMD_QUEUE: return DEVUPDATE_REQ_QUEUE;
+    default: return DEVUPDATE_REQ_NONE;
+    }
+}
+
+static void handle_client(int fd, bool recovery, const char* peer) {
     Header h;
     if (recv_all(fd, &h, sizeof(h), 10000) != 0) {
         return;
     }
     int bad = du_proto_check_header(&h, DEVUPDATE_MAX_ARGS);
+    du_view_request(bad == 1 ? DEVUPDATE_REQ_NONE : request_of(h.cmd), recovery || s_recovery != 0, peer);
+    du_view_event(true, "", "connection %s", peer);
     if (bad == 1) {
         send_line(fd, "error 1 bad header (protocol version %d expected)", DU_PROTO_VERSION);
         return;
@@ -813,9 +881,18 @@ static void handle_client(int fd, bool recovery) {
         log_msg(1, "devupdate: the version text is longer than the argument area (%lu bytes); ignored",
                 (unsigned long)h.args_len);
     }
+    du_view_incoming(s_incoming);
+    static const char* const k_restart[] = {"Restart game"};
+    static const char* const k_start[] = {"Start title"};
+    static const char* const k_files[] = {"Files command"};
+    static const char* const k_queue[] = {"Queue command"};
     switch (h.cmd) {
-    case CMD_PING: do_ping(fd); break;
+    case CMD_PING:
+        du_view_step("ping");
+        do_ping(fd);
+        break;
     case CMD_REPORT:
+        du_view_step("send crash report + log tail");
         if (s_report != NULL && s_report[0] != '\0') {
             size_t n = strlen(s_report);
             send_line(fd, "report %u", (unsigned)n);
@@ -843,6 +920,7 @@ static void handle_client(int fd, bool recovery) {
         break;
     case CMD_RESTART:
         send_line(fd, "ok restarting");
+        du_view_plan(1, k_restart);
         begin(recovery);
         hand_over(fd, true, 0, args, recovery);
         break;
@@ -852,13 +930,27 @@ static void handle_client(int fd, bool recovery) {
             break;
         }
         send_line(fd, "ok launching");
+        du_view_plan(1, h.title_id == s_title_id ? k_restart : k_start);
         begin(recovery);
         hand_over(fd, h.title_id == s_title_id, h.title_id, args, recovery);
         break;
     case CMD_PUSH: do_push(fd, &h, args, recovery); break;
-    case CMD_FILES: du_cmd_files(fd, args, h.size, h.crc); break;
-    case CMD_QUEUE: du_cmd_queue(fd, args, h.size, h.crc, recovery); break;
+    case CMD_FILES:
+        du_view_plan(1, k_files);
+        du_view_main(0);
+        du_view_step("files %.23s", args);
+        du_cmd_files(fd, args, h.size, h.crc);
+        break;
+    case CMD_QUEUE:
+        du_view_plan(1, k_queue);
+        du_view_main(0);
+        du_view_step("queue %.23s", args);
+        du_cmd_queue(fd, args, h.size, h.crc, recovery);
+        break;
     default: send_line(fd, "error 4 unknown command %u", (unsigned)h.cmd); break;
+    }
+    if (!s_busy && !s_relaunch_req) {
+        du_view_finish(); /* ping, report, files, queue: over (a relaunch under way keeps its step running) */
     }
 }
 
@@ -899,11 +991,18 @@ static void serve(bool recovery) {
         if (r == 0 || !(p.revents & POLLIN)) {
             continue;
         }
-        int fd = accept(s_listen, NULL, NULL);
+        struct sockaddr_in from;
+        socklen_t from_len = sizeof(from);
+        memset(&from, 0, sizeof(from));
+        int fd = accept(s_listen, (struct sockaddr*)&from, &from_len);
         if (fd < 0) {
             continue;
         }
-        handle_client(fd, recovery);
+        char peer[20];
+        u32 a = ntohl(from.sin_addr.s_addr);
+        snprintf(peer, sizeof(peer), "%lu.%lu.%lu.%lu", (unsigned long)(a >> 24), (unsigned long)((a >> 16) & 255),
+                 (unsigned long)((a >> 8) & 255), (unsigned long)(a & 255));
+        handle_client(fd, recovery, peer);
         close(fd);
     }
 }
@@ -912,31 +1011,64 @@ static volatile int s_server_done;
 
 static void server_main(void* arg) {
     (void)arg;
+    if (s_cfg.on_thread != NULL) {
+        s_cfg.on_thread("du-server", s_cfg.user);
+    }
     serve(false);
     s_server_done = 1;
 }
 
+/* The crash module hands over before its slow steps, so the report text may still grow: a queue run
+ * records it, so it waits until the text has not changed for 0.3 s (at most 3 s). */
+static void wait_report_quiet(void) {
+    if (s_report == NULL) {
+        return;
+    }
+    size_t last = strlen(s_report);
+    int quiet = 0;
+    for (int i = 0; i < 30 && quiet < 3; i++) {
+        svcSleepThread(100000000LL);
+        size_t n = strlen(s_report);
+        quiet = n == last ? quiet + 1 : 0;
+        last = n;
+    }
+}
+
 static void recovery_main(void* arg) {
     (void)arg;
+    if (s_cfg.on_thread != NULL) {
+        s_cfg.on_thread("du-recovery", s_cfg.user);
+    }
     LightEvent_Wait(&s_recovery_ev);
     if (s_quit) {
         return;
     }
     log_msg(1, "devupdate: recovery mode");
+    du_view_request(DEVUPDATE_REQ_RECOVERY, true, NULL);
+    du_view_event(true, "", "recovery mode (crash)");
     du_files_use_direct(true); /* the app's SD layer may be what crashed */
+    if (devupdate_queue_active()) {
+        du_view_step("queue: record the crash");
+        wait_report_quiet();
+    }
     du_queue_recovery(s_report); /* a queue run records the crash and relaunches; no return then */
     /* The server thread sees s_recovery within 0.5 s and returns; its
      * listener is then reused (closing and binding again can find the port
      * still taken). A server thread that does not return (it crashed, or it
      * is stuck in a request) loses its listener. */
+    du_view_step("server thread: hand over");
     for (int i = 0; i < 20 && !s_server_done; i++) {
         svcSleepThread(100000000LL);
     }
     if (!s_server_done) {
         close_listener();
+        du_view_end(true, "stuck: new socket");
+    } else {
+        du_view_end(true, "listener kept");
     }
-    int limit = s_cfg.recovery_net_seconds > 0 ? s_cfg.recovery_net_seconds : 30;
+    int limit = s_cfg.recovery_net_seconds > 0 ? s_cfg.recovery_net_seconds : s_cfg.recovery_net_seconds < 0 ? -1 : 30;
     u64 start = svcGetSystemTick();
+    du_view_step("network: wait for an address");
     for (;;) {
         if (FindDevice("soc:") < 0 && s_soc_buf != NULL) {
             close_listener();
@@ -946,14 +1078,17 @@ static void recovery_main(void* arg) {
         if (ip != 0 && ip != -1 && (s_listen >= 0 || open_listener())) {
             log_msg(1, "devupdate: recovery: waiting for the PC on %s:%u", inet_ntoa((struct in_addr){(u32)ip}),
                     (unsigned)s_cfg.port);
+            du_view_end(true, "%s", inet_ntoa((struct in_addr){(u32)ip}));
             break;
         }
-        if (svcGetSystemTick() - start > (u64)limit * SYSCLOCK_ARM11) {
+        if (limit > 0 && svcGetSystemTick() - start > (u64)limit * SYSCLOCK_ARM11) {
             log_msg(0, "devupdate: recovery: no network after %d s", limit);
+            du_view_fail(21, "recovery-network", 0, 0, "no network address");
             recovery_exit(false);
         }
         svcSleepThread(1000000000LL);
     }
+    du_view_finish(); /* the screen says "waiting for the PC" */
     serve(true);
 }
 
@@ -1096,6 +1231,7 @@ void du_send_line(int fd, const char* fmt, ...) {
         n = (int)sizeof(buf) - 2;
     }
     buf[n++] = '\n';
+    du_view_error_line(buf, (size_t)n);
     send_all(fd, buf, (size_t)n);
 }
 
