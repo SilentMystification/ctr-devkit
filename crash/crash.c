@@ -404,9 +404,13 @@ static void report_common(void) {
                  (unsigned long)s_wd_counter, (unsigned long)uptime_ms(), s_info.build != NULL ? s_info.build : "?");
     s64 used = 0;
     svcGetSystemInfo(&used, 0, 1);
-    crash_printf("[CRASH] memory: APPLICATION used %lld KiB, linear free %lu KiB%s%s", used / 1024,
-                 (unsigned long)(linearSpaceFree() / 1024), s_info.memory_note != NULL ? ", " : "",
-                 s_info.memory_note != NULL ? s_info.memory_note : "");
+    char big[32] = "";
+    if (s_info.linear_largest != NULL) {
+        snprintf(big, sizeof(big), " (largest block %lu KiB)", (unsigned long)(s_info.linear_largest() / 1024));
+    }
+    crash_printf("[CRASH] memory: APPLICATION used %lld KiB, linear free %lu KiB%s, VRAM free %lu KiB%s%s", used / 1024,
+                 (unsigned long)(linearSpaceFree() / 1024), big, (unsigned long)(vramSpaceFree() / 1024),
+                 s_info.memory_note != NULL ? ", " : "", s_info.memory_note != NULL ? s_info.memory_note : "");
     for (int i = 0; i < 4; i++) {
         if (s_info.lines[i] != NULL) {
             crash_printf("[CRASH] %s", s_info.lines[i]);

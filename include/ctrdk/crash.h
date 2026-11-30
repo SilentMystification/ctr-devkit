@@ -54,6 +54,9 @@ typedef struct {
     const char* scene;       /* the current scene */
     const char* memory_note; /* appended to the memory line ("QTM on") */
     const char* lines[4];    /* extra report lines, written as "[CRASH] <line>" */
+    /* Largest free linear block in bytes, for the memory line; NULL = not shown. Called on the crash path: it
+     * must be bounded and must not block (the game side owns the allocator, so the library does not guess). */
+    unsigned (*linear_largest)(void);
 } CrashAppInfo;
 
 /* When a shutdown hook runs. Hooks of a stage run in ascending order. */
