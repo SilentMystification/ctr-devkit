@@ -770,11 +770,19 @@ static void coh_one(MemId m, u32 n) {
             delivered ? 100.0 * nb / words : NAN, "%stale", NAN, note);
         cache_flush(p, n);
     }
-    /* GPU writes, CPU reads, without and with an invalidate. */
+    /* GPU writes, CPU reads, without and with an invalidate. The writer is a TextureCopy from VRAM: the memory
+     * fill (PSC) writes wrong data outside VRAM (gpu_check fill_dst, console 2026-11-30), which made the 2026-11-30
+     * run's 100 % stale a result of the writer, not of the invalidate. The VRAM source is filled by the PSC. */
     fill_pattern(p, words, A);
     cache_flush(p, n);
     k_read_ldm(p, n); /* A now in the cache, clean */
-    GxT t = gx_fill(p, n, 0x5EED5EEDu);
+    GxT t = {0};
+    if (g_mem[MEM_VRAM].gpu && n <= g_mem[MEM_VRAM].size) {
+        t = gx_fill(g_mem[MEM_VRAM].base, n, 0x5EED5EEDu);
+        if (t.ok) {
+            t = gx_texcopy(p, g_mem[MEM_VRAM].base, n);
+        }
+    }
     u32 stale = 0;
     for (u32 i = 0; i < words; i++) {
         stale += p[i] != 0x5EED5EEDu;
