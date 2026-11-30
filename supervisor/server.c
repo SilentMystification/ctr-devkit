@@ -12,10 +12,17 @@
  *   2      push (CIA payload)      terminate, AM install (64 KiB writes, CRC before the commit),
  *                                  GPU reset attempt, launch with the switches; the supervisor's own
  *                                  title: install to NAND, launch the game if it is not running, exit
- *   6      files get|ls <path>     read-only: the app's folder (dir=), "@sv/..." this module's folder
+ *   6      files get|ls <path>     read-only: the app's folder (dir=), "@sv/..." this module's folder,
+ *                                  "@luma/..." Luma3DS's exception dumps (sdmc:/luma/dumps)
  *   0x104  watch N                 arm (N s) or disarm (0) the watchdog
  *   0x105  reboot [hard|dry]       NS_RebootToTitle(game), else APT_HardwareResetAsync
  *   0x106  exit                    the supervisor ends (its update, uninstall)
+ *   0x107  title <tid> [switches]  ends the game (and the last other title), launches tid through NS
+ *                                  (e.g. ftpd; `launch` or `title <game>` goes back)
+ *   0x108  snap [stack=N]          the game's threads: registers and N stack bytes each (dbg.c)
+ *   0x109  gdb [launch] [switches] "gdb rsp" line, then the GDB remote protocol on this socket:
+ *                                  attached to the running game, or launched suspended at its entry
+ *   0x10A  autostart on|off|status the power-on start switch file (docs: "Supervisor: autostart")
  *
  * SPDX-License-Identifier: MIT
  * Copyright (c) the ctr-devkit authors
@@ -39,6 +46,8 @@
 #include "ctrdk/supervisor.h"
 #include "policy.h"
 #include "sv_internal.h"
+
+static uint64_t s_other_tid; /* the last title launched with `title` */
 
 #define MAX_ARGS 0x2F0
 #define CHUNK 0x10000
@@ -105,6 +114,8 @@ void sv_config_defaults(SvConfig* cfg) {
     cfg->gpureset = 2;
     cfg->launch_flags = 1; /* PMLAUNCHFLAG_NORMAL_APPLICATION */
     cfg->log_file = true;
+    cfg->debug = true;
+    cfg->snap_on_hang = true;
 }
 
 void sv_config_load(SvConfig* cfg, bool with_port) {
@@ -149,6 +160,10 @@ void sv_config_load(SvConfig* cfg, bool with_port) {
             cfg->ndm_hold = x != 0;
         } else if (strcmp(line, "log") == 0) {
             cfg->log_file = x != 0;
+        } else if (strcmp(line, "debug") == 0) {
+            cfg->debug = x != 0;
+        } else if (strcmp(line, "snap_on_hang") == 0) {
+            cfg->snap_on_hang = x != 0;
         }
     }
     fclose(f);
@@ -346,7 +361,8 @@ static void do_status(int fd, const SvConfig* cfg) {
     send_line(fd, "status config gpureset=%d launch=%s launch_flags=%lx terminate_ms=%lu ndm_hold=%d log=%d", cfg->gpureset,
               cfg->launch_pm ? "pm" : "ns", (unsigned long)cfg->launch_flags, (unsigned long)cfg->terminate_ms,
               cfg->ndm_hold ? 1 : 0, cfg->log_file ? 1 : 0);
-    send_line(fd, "status commands=ping,status,terminate,launch,push,files,watch,reboot,exit");
+    send_line(fd, "status debug=%d snap_on_hang=%d", cfg->debug ? 1 : 0, cfg->snap_on_hang ? 1 : 0);
+    send_line(fd, "status commands=ping,status,terminate,launch,push,files,watch,reboot,exit,title,snap,gdb,autostart");
     send_line(fd, "done");
 }
 
@@ -411,6 +427,88 @@ static void push_fail(int fd, int code, const char* what, const char* stage, u32
     send_line(fd, "%s", t);
 }
 
+static bool sv_file_exists(const char* path) {
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+
+static u32 le32p(const u8* p) { return (u32)p[0] | (u32)p[1] << 8 | (u32)p[2] << 16 | (u32)p[3] << 24; }
+
+/* The supervisor's own CIA on the SD route (docs/CTR_DEVKIT_PLAN.md "Supervisor: boot safety"): the
+ * CIA's first content (the NCCH) streams to CTRDK_SV_SD_CXI.tmp, and only a whole, CRC-checked
+ * transfer replaces CTRDK_SV_SD_CXI. Then this module exits; the app's guarded ensure() starts the
+ * new one (the block files are removed: a new module gets one try). */
+static void self_update_sd(int fd, const DuHeader* h) {
+    static const char tmp[] = CTRDK_SV_SD_CXI ".tmp";
+    mkdir("sdmc:/luma", 0777);
+    mkdir("sdmc:/luma/sysmodules", 0777);
+    FILE* o = fopen(tmp, "wb");
+    if (o == NULL) {
+        push_fail(fd, 13, "cannot write " CTRDK_SV_SD_CXI ".tmp", "sd-open", 0, errno);
+        return;
+    }
+    send_line(fd, "ok receiving %lu (sd route: %s)", (unsigned long)h->size, CTRDK_SV_SD_CXI);
+    u8 head[0x20];
+    u32 have_head = 0, cstart = 0, cend = 0, done = 0, crc = 0xFFFFFFFFu, wrote = 0;
+    bool bad = false;
+    while (done < h->size) {
+        u32 want = CHUNK;
+        if (want > h->size - done) {
+            want = h->size - done;
+        }
+        int r = recv_some(fd, s_buf, want, RECV_TIMEOUT_MS);
+        if (r <= 0) {
+            fclose(o);
+            remove(tmp);
+            push_fail(fd, r == 0 ? 14 : 15, r == 0 ? "connection closed" : "receive timeout", "receive", done, 0);
+            return;
+        }
+        crc = crc_update(crc, s_buf, (u32)r);
+        for (u32 i = 0; i < (u32)r && have_head < sizeof(head); i++) {
+            head[have_head++] = s_buf[i];
+            if (have_head == sizeof(head)) {
+                cstart = ((le32p(head) + 63u) & ~63u) + ((le32p(head + 8) + 63u) & ~63u) +
+                         ((le32p(head + 12) + 63u) & ~63u) + ((le32p(head + 16) + 63u) & ~63u);
+                cend = cstart + le32p(head + 0x18);
+                bad = le32p(head + 0x1C) != 0 || cend <= cstart || cend > h->size;
+            }
+        }
+        if (have_head == sizeof(head) && !bad) {
+            u32 lo = done, hi = done + (u32)r;
+            u32 a = lo > cstart ? lo : cstart, b = hi < cend ? hi : cend;
+            if (a < b) {
+                if (fwrite(s_buf + (a - lo), 1, b - a, o) != b - a) {
+                    bad = true;
+                }
+                wrote += b - a;
+            }
+        }
+        done += (u32)r;
+    }
+    bool closed = fclose(o) == 0;
+    crc = ~crc;
+    if (crc != h->crc || bad || !closed || wrote != cend - cstart) {
+        remove(tmp);
+        push_fail(fd, crc != h->crc ? 5 : 17, crc != h->crc ? "crc mismatch" : "bad CIA or SD write", "sd-write", done,
+                  (Result)crc);
+        return;
+    }
+    remove(CTRDK_SV_SD_CXI);
+    if (rename(tmp, CTRDK_SV_SD_CXI) != 0) {
+        push_fail(fd, 17, "rename failed", "sd-rename", done, errno);
+        return;
+    }
+    remove(CTRDK_SV_PENDING);
+    remove(CTRDK_SV_FAILED);
+    send_line(fd, "installed %016llx to %s (%lu bytes)", (unsigned long long)CTRDK_SV_TITLE_ID, CTRDK_SV_SD_CXI,
+              (unsigned long)wrote);
+    sv_log("supervisor: self-update written to %s (%lu bytes)", CTRDK_SV_SD_CXI, (unsigned long)wrote);
+    send_line(fd, "exiting: the app's ensure() (at its start, or its heartbeat thread within 10 s) starts the new supervisor");
+    set_last("self-update written (sd), exiting");
+    send_line(fd, "done");
+    sv_exit_requested = true;
+}
+
 static void do_push(int fd, const SvConfig* cfg, const DuHeader* h, const char* switches, const char* incoming) {
     uint64_t tid = h->title_id;
     bool self = tid == CTRDK_SV_TITLE_ID;
@@ -429,6 +527,10 @@ static void do_push(int fd, const SvConfig* cfg, const DuHeader* h, const char* 
     if (!self) {
         sv_terminate(cfg, tid, rep, sizeof(rep)); /* always: whatever state the game is in */
         send_line(fd, "%s", rep);
+    }
+    if (self && !sv_file_exists(CTRDK_SV_ALLOW_NAND)) {
+        self_update_sd(fd, h);
+        return;
     }
     Result rc = amInit();
     if (R_FAILED(rc)) {
@@ -526,12 +628,16 @@ relaunch_old:
 
 /* ---- files (read-only) ---- */
 
-/* "@sv/x" -> this module's folder, "@/x" or "x" -> the app's folder. false: bad path or no folder. */
+/* "@sv/x" -> this module's folder, "@luma/x" -> Luma3DS's exception dumps (sdmc:/luma/dumps),
+ * "@/x" or "x" -> the app's folder. false: bad path or no folder. */
 static bool ro_path(const SvConfig* cfg, const char* rel, char* out, size_t n, int fd) {
     const char* root = cfg->dir;
     if (strncmp(rel, "@sv/", 4) == 0 || strcmp(rel, "@sv") == 0) {
         root = SV_DIR;
         rel += rel[3] == '/' ? 4 : 3;
+    } else if (strncmp(rel, "@luma/", 6) == 0 || strcmp(rel, "@luma") == 0) {
+        root = "sdmc:/luma/dumps";
+        rel += rel[5] == '/' ? 6 : 5;
     } else if (strncmp(rel, "@/", 2) == 0) {
         rel += 2;
     } else if (strcmp(rel, "@") == 0) {
@@ -660,6 +766,136 @@ static void do_reboot(int fd, const SvConfig* cfg, const char* args) {
     set_last(rep);
 }
 
+/* ---- Other titles, the debugger, autostart ---- */
+
+static void do_title(int fd, const SvConfig* cfg, const char* args) {
+    char* end = NULL;
+    uint64_t tid = strtoull(args, &end, 16);
+    if (tid == 0 || end == args) {
+        send_line(fd, "error 3 title: <16 hex digits> [switches]");
+        return;
+    }
+    while (*end == ' ') {
+        end++;
+    }
+    char rep[200];
+    uint64_t g = game_tid(cfg);
+    if (g != 0 && sv_game_state(g, NULL) != SV_GAME_STOPPED) {
+        sv_terminate(cfg, g, rep, sizeof(rep)); /* one application at a time */
+        send_line(fd, "%s", rep);
+    }
+    if (s_other_tid != 0 && s_other_tid != tid && sv_game_state(s_other_tid, NULL) != SV_GAME_STOPPED) {
+        sv_terminate(cfg, s_other_tid, rep, sizeof(rep));
+        send_line(fd, "%s", rep);
+    }
+    int32_t r;
+    if (tid == g) {
+        r = relaunch(fd, cfg, g, end, cfg->gpureset); /* the game: with its switches, the watchdog as for launch */
+        s_other_tid = 0;
+    } else {
+        SvConfig c = *cfg;
+        c.launch_pm = false;
+        r = sv_launch(&c, tid, "", rep, sizeof(rep));
+        remove(SV_LAUNCH_ARGS_FILE); /* the arguments file is the game's, not this title's */
+        send_line(fd, "%s", rep);
+        s_other_tid = tid;
+        set_last(rep);
+    }
+    if (R_FAILED(r)) {
+        send_line(fd, "error 23 launch of %016llx failed: rc=%08lx", (unsigned long long)tid, (unsigned long)r);
+        return;
+    }
+    send_line(fd, "done");
+}
+
+static void snap_line(void* user, const char* line) { send_line(*(int*)user, "%s", line); }
+
+static bool need_debug(int fd, const SvConfig* cfg) {
+    if (cfg->debug) {
+        return true;
+    }
+    send_line(fd, "error 25 the debugger is off (debug=0 in %s)", CTRDK_SV_CONFIG);
+    return false;
+}
+
+static void do_snap(int fd, const SvConfig* cfg, const char* args) {
+    if (!need_debug(fd, cfg) || !need_game(fd, cfg)) {
+        return;
+    }
+    uint32_t pid = (uint32_t)sv_kv_int(args, "pid", 0);
+    if (pid == 0 && sv_game_state(game_tid(cfg), &pid) != SV_GAME_RUNNING) {
+        send_line(fd, "error 26 the game is not running");
+        return;
+    }
+    char path[64];
+    long stack = sv_kv_int(args, "stack", 256);
+    int32_t r = sv_dbg_snapshot(pid, "pc", (uint32_t)(stack < 0 ? 0 : stack), !sv_has_word(args, "nosave"), snap_line,
+                                &fd, NULL, NULL, 0, path, sizeof(path));
+    if (path[0]) {
+        send_line(fd, "saved %s", path);
+    }
+    if (R_FAILED(r)) {
+        send_line(fd, "error 27 attach failed: rc=%08lx", (unsigned long)r);
+        return;
+    }
+    send_line(fd, "done");
+}
+
+static void do_gdb(int fd, const SvConfig* cfg, const char* args) {
+    if (!need_debug(fd, cfg) || !need_game(fd, cfg)) {
+        return;
+    }
+    char rep[240];
+    int32_t r;
+    if (strncmp(args, "launch", 6) == 0) {
+        const char* sw = args + 6;
+        while (*sw == ' ') {
+            sw++;
+        }
+        sv_terminate(cfg, game_tid(cfg), rep, sizeof(rep));
+        send_line(fd, "%s", rep);
+        sv_gpu_reset(cfg->gpureset, rep, sizeof(rep));
+        send_line(fd, "%s", rep);
+        r = sv_dbg_launch_attach(cfg, game_tid(cfg), sw, rep, sizeof(rep));
+        snprintf(s_switches, sizeof(s_switches), "%s", sw);
+        send_line(fd, "%s", rep);
+    } else {
+        uint32_t pid = (uint32_t)sv_kv_int(args, "pid", 0);
+        if (pid == 0 && sv_game_state(game_tid(cfg), &pid) != SV_GAME_RUNNING) {
+            send_line(fd, "error 26 the game is not running (gdb launch starts it under the debugger)");
+            return;
+        }
+        r = sv_dbg_attach_pid(pid);
+        snprintf(rep, sizeof(rep), "gdb attach pid=%lu rc=%08lx", (unsigned long)pid, (unsigned long)r);
+        send_line(fd, "%s", rep);
+    }
+    sv_log("supervisor: %s", rep);
+    if (R_FAILED(r)) {
+        sv_dbg_detach_all();
+        send_line(fd, "error 27 the debugger could not attach (another debugger, e.g. Rosalina's, holds it?)");
+        return;
+    }
+    set_last("gdb session");
+    send_line(fd, "gdb rsp"); /* from here on the GDB remote protocol, until gdb detaches or the socket closes */
+    int s = sv_dbg_gdb_serve(fd);
+    sv_log("supervisor: gdb session ended (%d), game detached", s);
+    set_last("gdb session ended");
+    sv_wd_launched(&s_wd, now_ms()); /* a stopped game was not a hang */
+}
+
+static void do_autostart(int fd, const char* args) {
+    char why[200];
+    int on = sv_has_word(args, "on") ? 1 : sv_has_word(args, "off") ? 0 : -1;
+    int r = ctrdk_sv_autostart_apply(on, true, why, sizeof(why));
+    sv_log("supervisor: autostart %s: %d %s", on > 0 ? "on" : on == 0 ? "off" : "status", r, why);
+    send_line(fd, "autostart %s", why);
+    if (r < 0) {
+        send_line(fd, "error 28 autostart refused (%d)", r);
+        return;
+    }
+    send_line(fd, "done");
+}
+
 /* ---- Watchdog ---- */
 
 static void watchdog_tick(const SvConfig* cfg) {
@@ -680,6 +916,11 @@ static void watchdog_tick(const SvConfig* cfg) {
         sv_log("supervisor: watchdog: no heartbeat change for %llu ms (flags %lu, state %s): relaunch %lu of %lu",
                (unsigned long long)stale, (unsigned long)s_wd.flags, state_text(st), (unsigned long)s_wd.relaunches,
                (unsigned long)s_wd.max_relaunches);
+        uint32_t pid = 0;
+        if (cfg->debug && cfg->snap_on_hang && sv_game_state(game_tid(cfg), &pid) == SV_GAME_RUNNING) {
+            char path[64];
+            sv_dbg_snapshot(pid, "watchdog", 512, true, NULL, NULL, NULL, NULL, 0, path, sizeof(path));
+        }
         relaunch(-1, cfg, game_tid(cfg), s_switches, cfg->gpureset);
     } else if (act == SV_WD_GIVE_UP) {
         sv_hb_set_watch(0);
@@ -708,6 +949,7 @@ static void handle_client(int fd, SvConfig* cfg) {
     }
     sv_config_load(cfg, false); /* game=, dir=, token= and the switches may have changed */
     s_wd.max_relaunches = cfg->max_relaunches;
+    sv_hb_set_debug(cfg->debug);
     int bad = du_proto_check_header(&h, MAX_ARGS);
     if (bad == 1) {
         send_line(fd, "error 1 bad header (protocol version %d expected)", DU_PROTO_VERSION);
@@ -738,6 +980,10 @@ static void handle_client(int fd, SvConfig* cfg) {
     case CTRDK_SV_CMD_FILES: do_files(fd, cfg, args); break;
     case CTRDK_SV_CMD_WATCH: do_watch(fd, args); break;
     case CTRDK_SV_CMD_REBOOT: do_reboot(fd, cfg, args); break;
+    case CTRDK_SV_CMD_TITLE: do_title(fd, cfg, args); break;
+    case CTRDK_SV_CMD_SNAP: do_snap(fd, cfg, args); break;
+    case CTRDK_SV_CMD_GDB: do_gdb(fd, cfg, args); break;
+    case CTRDK_SV_CMD_AUTOSTART: do_autostart(fd, args); break;
     case CTRDK_SV_CMD_EXIT:
         send_line(fd, "exiting");
         send_line(fd, "done");
@@ -746,7 +992,7 @@ static void handle_client(int fd, SvConfig* cfg) {
         sv_exit_requested = true;
         break;
     default:
-        send_line(fd, "error 4 unknown command %u (supervisor: ping status terminate launch push files watch reboot exit)",
+        send_line(fd, "error 4 unknown command %u (supervisor: ping status terminate launch push files watch reboot exit title snap gdb autostart)",
                   (unsigned)h.cmd);
         break;
     }

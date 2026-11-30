@@ -64,6 +64,11 @@ typedef enum {
     CRASH_STAGE_COUNT
 } CrashStage;
 
+/* One thread's registers from outside the process (a debugger: the ctr-devkit supervisor). */
+typedef struct {
+    uint32_t tid, pc, lr, sp;
+} CrashRemoteThread;
+
 typedef struct {
     const char* app_name;    /* crash screen title: "<app_name> crashed" */
     const char* report_path; /* report file, appended; NULL = none. Written with open/write, no heap */
@@ -95,6 +100,12 @@ typedef struct {
     uint64_t boot_tick;      /* svcGetSystemTick at process start, for "uptime"; 0 = at crash_setup */
     const char* screen_dump; /* test aid: path prefix; once the crash screen is drawn both screens are written as
                                 <prefix>_top.ppm and <prefix>_bottom.ppm; NULL = off */
+    /* Hang reports (watchdog): the kernel's svcGetThreadContext is a stub, so the app cannot read
+     * its other threads' registers. When set, the report asks this for them (e.g. the supervisor's
+     * debugger snapshot, ctrdk_supervisor_snapshot): fills up to max entries, returns the count or
+     * a negative error; snap_index names the saved snapshot. Called on the watchdog's report thread;
+     * it may block (the report's 5 s deadline covers it). NULL = none. */
+    int (*remote_threads)(CrashRemoteThread* out, int max, uint32_t* snap_index, void* user);
 } CrashConfig;
 
 /* crash_setup + crash_start. */

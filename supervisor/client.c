@@ -76,20 +76,255 @@ static bool is_running(bool* known) {
     return false;
 }
 
-int32_t ctrdk_supervisor_status(CtrdkSvStatus* out) {
-    memset(out, 0, sizeof(*out));
-    Result r = amInit();
-    if (R_SUCCEEDED(r)) {
+/* ---- Boot safety: where the module comes from, the block files, the preflight ---- */
+
+static bool file_exists(const char* path) {
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+
+/* Luma3DS's loader takes CTRDK_SV_SD_CXI only with "Enable loading external FIRMs and modules" on
+ * and Luma on the SD card (loader main.c loadCFWInfo: svcGetSystemInfo 0x10000/3 bit 1 and
+ * 0x10000/0x203; openSysmoduleCxi uses ARCHIVE_SDMC only in SD mode). */
+static bool luma_ext_modules(void) {
+    s64 out = 0;
+    if (svcGetSystemInfo(&out, 0x20000, 0) != 1) {
+        return false; /* not Luma3DS with its kernel extension */
+    }
+    s64 cfg = 0, sd = 0;
+    if (R_FAILED(svcGetSystemInfo(&cfg, 0x10000, 3)) || R_FAILED(svcGetSystemInfo(&sd, 0x10000, 0x203))) {
+        return false;
+    }
+    return ((u32)cfg & 2u) != 0 && sd != 0;
+}
+
+static bool nand_installed(uint16_t* version) {
+    bool yes = false;
+    if (R_SUCCEEDED(amInit())) {
         AM_TitleEntry e;
         u64 tid = CTRDK_SV_TITLE_ID;
         if (R_SUCCEEDED(AM_GetTitleInfo(MEDIATYPE_NAND, 1, &tid, &e))) {
-            out->installed = true;
-            out->version = e.version;
+            yes = true;
+            *version = e.version;
         }
         amExit();
     }
+    return yes;
+}
+
+static void fill_route(CtrdkSvStatus* st) {
+    st->sd_cxi = file_exists(CTRDK_SV_SD_CXI);
+    st->luma_ext_modules = luma_ext_modules();
+    st->nand_installed = nand_installed(&st->version);
+    if (st->sd_cxi && st->luma_ext_modules) {
+        st->route = CTRDK_SV_ROUTE_SD; /* loader takes the file over any NAND title */
+    } else if (st->nand_installed && file_exists(CTRDK_SV_ALLOW_NAND)) {
+        st->route = CTRDK_SV_ROUTE_NAND;
+    } else {
+        st->route = CTRDK_SV_ROUTE_NONE;
+    }
+    st->installed = st->route != CTRDK_SV_ROUTE_NONE;
+}
+
+static void first_line(const char* path, char* out, size_t n) {
+    out[0] = '\0';
+    FILE* f = fopen(path, "r");
+    if (f == NULL) {
+        return;
+    }
+    if (fgets(out, (int)n, f) == NULL) {
+        out[0] = '\0';
+    }
+    fclose(f);
+    out[strcspn(out, "\r\n")] = '\0';
+}
+
+static void fill_block(CtrdkSvStatus* st) {
+    st->why[0] = '\0';
+    if (file_exists(CTRDK_SV_KILL)) {
+        st->blocked = CTRDK_SV_BLOCK_KILL;
+        snprintf(st->why, sizeof(st->why), "kill switch %s", CTRDK_SV_KILL);
+    } else if (file_exists(CTRDK_SV_PENDING)) {
+        st->blocked = CTRDK_SV_BLOCK_PENDING;
+        char t[80];
+        first_line(CTRDK_SV_PENDING, t, sizeof(t));
+        snprintf(st->why, sizeof(st->why), "last start never returned (%s)", t);
+    } else if (file_exists(CTRDK_SV_FAILED)) {
+        st->blocked = CTRDK_SV_BLOCK_PREFLIGHT;
+        first_line(CTRDK_SV_FAILED, st->why, sizeof(st->why));
+    } else {
+        st->blocked = CTRDK_SV_BLOCK_NONE;
+    }
+}
+
+static void write_text(const char* path, const char* text) {
+    mkdir("sdmc:/3ds", 0777);
+    mkdir("sdmc:/3ds/ctrdk", 0777);
+    FILE* f = fopen(path, "w");
+    if (f != NULL) {
+        fputs(text, f);
+        fputc('\n', f);
+        fclose(f); /* FSFILE_Close commits it: it must be on the card before PM is asked */
+    }
+}
+
+static void record_failure(const char* stage, Result r, const char* detail) {
+    char t[200];
+    snprintf(t, sizeof(t), "%s failed: %08lx %s", stage, (unsigned long)r, detail);
+    write_text(CTRDK_SV_FAILED, t);
+}
+
+void ctrdk_supervisor_clear_block(void) {
+    remove(CTRDK_SV_PENDING);
+    remove(CTRDK_SV_FAILED);
+}
+
+int32_t ctrdk_supervisor_status(CtrdkSvStatus* out) {
+    memset(out, 0, sizeof(*out));
+    fill_route(out);
+    fill_block(out);
     out->running = is_running(&out->running_known);
+    return 0;
+}
+
+/* -- preflight: the checks loader makes before it can fail (loader.c LoadProcessImpl, loadCode;
+ * patcher.c readSysmoduleCxiCode), on the bytes loader will read -- */
+
+#define NCCH_FLAG_NOCRYPTO 4u
+
+typedef struct {
+    u8 hdr[0x200];   /* NCCH header */
+    u8 exh[0x400];   /* ExHeader (SCI + ACI) */
+} NcchHead;
+
+static uint32_t rd32(const u8* p) { return le32(p); }
+
+/* The ExHeader checks: the title, the compress flag, a memory-region descriptor among the kernel
+ * capabilities (LoadProcessImpl returns an error, and loader panics, without one), and the
+ * decompressed size against the code set's pages (loadCode: 0xC900464F, then panic). code is the
+ * .code bytes' last 8 (the LZSS footer) when compressed. */
+static bool exh_ok(const u8* exh, uint32_t code_size, const u8* footer, char* why, size_t n) {
+    uint64_t tid = (uint64_t)rd32(exh + 0x200) | (uint64_t)rd32(exh + 0x204) << 32;
+    if (tid != CTRDK_SV_TITLE_ID) {
+        snprintf(why, n, "ExHeader title %016llx", (unsigned long long)tid);
+        return false;
+    }
+    bool compressed = (exh[0xD] & 1u) != 0;
+    uint32_t pages = ((rd32(exh + 0x18) + 4095u) >> 12) + ((rd32(exh + 0x28) + 4095u) >> 12) +
+                     ((rd32(exh + 0x38) + 4095u) >> 12);
+    uint32_t region = 0;
+    for (int i = 0; i < 28; i++) {
+        uint32_t d = rd32(exh + 0x370 + 4 * i);
+        if ((d >> 23) == 0x1FE) {
+            region = d & 0xF00;
+        }
+    }
+    if (region == 0) {
+        snprintf(why, n, "no memory-region kernel descriptor");
+        return false;
+    }
+    uint32_t full = code_size;
+    if (compressed) {
+        if (code_size < 8) {
+            snprintf(why, n, "compressed .code of %lu bytes", (unsigned long)code_size);
+            return false;
+        }
+        full = code_size + rd32(footer + 4); /* LZSS footer: the size the data grows by */
+    }
+    if (code_size > pages << 12 || full > pages << 12) {
+        snprintf(why, n, ".code %lu bytes (%lu decompressed) > %lu pages", (unsigned long)code_size,
+                 (unsigned long)full, (unsigned long)pages);
+        return false;
+    }
+    return true;
+}
+
+/* Route SD: the file as readSysmoduleCxiCode reads it. */
+static Result preflight_sd(char* why, size_t n) {
+    FILE* f = fopen(CTRDK_SV_SD_CXI, "rb");
+    if (f == NULL) {
+        snprintf(why, n, "%s missing", CTRDK_SV_SD_CXI);
+        return CTRDK_SV_ERR_PREFLIGHT;
+    }
+    static NcchHead h;
+    Result r = CTRDK_SV_ERR_PREFLIGHT;
+    fseek(f, 0, SEEK_END);
+    long fsize = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fread(&h, 1, sizeof(h), f) != sizeof(h) || memcmp(h.hdr + 0x100, "NCCH", 4) != 0) {
+        snprintf(why, n, "not an NCCH");
+        goto out;
+    }
+    uint64_t pid = (uint64_t)rd32(h.hdr + 0x118) | (uint64_t)rd32(h.hdr + 0x11C) << 32;
+    if (pid != CTRDK_SV_TITLE_ID || rd32(h.hdr + 0x180) != 0x400) {
+        snprintf(why, n, "program %016llx, ExHeader size %lx", (unsigned long long)pid, (unsigned long)rd32(h.hdr + 0x180));
+        goto out;
+    }
+    if (!(h.hdr[0x18F] & NCCH_FLAG_NOCRYPTO)) {
+        snprintf(why, n, "encrypted NCCH (flags %02x): loader reads the file raw", h.hdr[0x18F]);
+        goto out;
+    }
+    uint32_t unit = 9u + h.hdr[0x18E];
+    uint32_t exefs = rd32(h.hdr + 0x1A0) << unit, exefs_size = rd32(h.hdr + 0x1A4) << unit;
+    u8 ex[0x200];
+    if (exefs_size < sizeof(ex) || exefs < 0x600 || fseek(f, (long)exefs, SEEK_SET) != 0 ||
+        fread(ex, 1, sizeof(ex), f) != sizeof(ex)) {
+        snprintf(why, n, "ExeFS at %lx size %lx unreadable", (unsigned long)exefs, (unsigned long)exefs_size);
+        goto out;
+    }
+    uint32_t coff = 0, csize = 0;
+    for (int i = 0; i < 8; i++) {
+        if (memcmp(ex + 16 * i, ".code\0\0\0", 8) == 0) {
+            coff = rd32(ex + 16 * i + 8);
+            csize = rd32(ex + 16 * i + 12);
+        }
+    }
+    long cend = (long)exefs + 0x200 + (long)coff + (long)csize;
+    u8 footer[8] = {0};
+    if (csize == 0 || cend > fsize || fseek(f, cend - 8, SEEK_SET) != 0 || fread(footer, 1, 8, f) != 8) {
+        snprintf(why, n, ".code at %lx size %lx past the file end (%ld)", (unsigned long)coff, (unsigned long)csize, fsize);
+        goto out;
+    }
+    if (exh_ok(h.exh, csize, footer, why, n)) {
+        r = 0;
+    }
+out:
+    fclose(f);
     return r;
+}
+
+/* Route NAND: the same FS read as loader's (one FSFILE_Read of the whole ExeFS .code), through the
+ * title-content archive with the title ID instead of loader's program handle. The ExHeader is not
+ * reachable this way; the FS read is the call that failed on the owner's console. */
+static Result preflight_nand(char* why, size_t n) {
+    u32 apath[4] = {(u32)CTRDK_SV_TITLE_ID, (u32)(CTRDK_SV_TITLE_ID >> 32), MEDIATYPE_NAND, 0};
+    u32 fpath[5] = {0, 0, 2 /* ExeFS */, 0, 0};
+    memcpy(&fpath[3], ".code\0\0\0", 8);
+    FS_Path ap = {PATH_BINARY, sizeof(apath), apath}, fp = {PATH_BINARY, sizeof(fpath), fpath};
+    Handle fh = 0;
+    Result r = FSUSER_OpenFileDirectly(&fh, ARCHIVE_SAVEDATA_AND_CONTENT, ap, fp, FS_OPEN_READ, 0);
+    if (R_FAILED(r)) {
+        snprintf(why, n, "open .code (title content archive): %08lx", (unsigned long)r);
+        return r;
+    }
+    u64 size = 0;
+    r = FSFILE_GetSize(fh, &size);
+    u8* buf = R_SUCCEEDED(r) && size > 0 && size <= (1u << 20) ? malloc((size_t)size) : NULL;
+    if (buf == NULL) {
+        snprintf(why, n, "size of .code: %08lx %llu", (unsigned long)r, (unsigned long long)size);
+        FSFILE_Close(fh);
+        return R_FAILED(r) ? r : CTRDK_SV_ERR_PREFLIGHT;
+    }
+    u32 got = 0;
+    r = FSFILE_Read(fh, &got, 0, buf, (u32)size);
+    FSFILE_Close(fh);
+    free(buf);
+    if (R_FAILED(r) || got != size) {
+        snprintf(why, n, "read of .code (%llu bytes): %08lx, got %lu", (unsigned long long)size, (unsigned long)r,
+                 (unsigned long)got);
+        return R_FAILED(r) ? r : CTRDK_SV_ERR_PREFLIGHT;
+    }
+    return 0;
 }
 
 static Result pm_end(void) {
@@ -102,19 +337,88 @@ static Result pm_end(void) {
     return r;
 }
 
-static Result pm_start(void) {
-    Result r = pmAppInit();
-    if (R_FAILED(r)) {
-        return r;
+/* The only place that asks PM to start the module. */
+static Result guarded_start(const CtrdkSvStatus* st) {
+    if (st->blocked != CTRDK_SV_BLOCK_NONE) {
+        return CTRDK_SV_ERR_BLOCKED;
     }
-    r = PMAPP_LaunchTitle(&s_prog, 0); /* no flags: not an application, not tied to the caller */
-    pmAppExit();
+    if (st->route == CTRDK_SV_ROUTE_NONE) {
+        return 0; /* nothing to start */
+    }
+    char why[120] = "";
+    Result r = st->route == CTRDK_SV_ROUTE_SD ? preflight_sd(why, sizeof(why)) : preflight_nand(why, sizeof(why));
+    if (R_FAILED(r)) {
+        record_failure(st->route == CTRDK_SV_ROUTE_SD ? "preflight sd" : "preflight nand", r, why);
+        return CTRDK_SV_ERR_PREFLIGHT;
+    }
+    char mark[96];
+    snprintf(mark, sizeof(mark), "route=%s tick=%llu", st->route == CTRDK_SV_ROUTE_SD ? "sd" : "nand",
+             (unsigned long long)svcGetSystemTick());
+    write_text(CTRDK_SV_PENDING, mark);
+    r = pmAppInit();
+    if (R_SUCCEEDED(r)) {
+        r = PMAPP_LaunchTitle(&s_prog, 0); /* no flags: not an application, not tied to the caller */
+        pmAppExit();
+    }
+    remove(CTRDK_SV_PENDING); /* PM answered: loader did not take the console down */
+    if (R_FAILED(r)) {
+        record_failure("launch", r, st->route == CTRDK_SV_ROUTE_SD ? "(sd)" : "(nand)");
+    }
     return r;
 }
 
 static void fail(CtrdkSvResult* out, const char* stage, Result r) {
     out->stage = stage;
     out->result = r;
+}
+
+/* The CIA's first content (the NCCH) to CTRDK_SV_SD_CXI, through a .tmp file and a rename. */
+static Result cia_to_sd_cxi(FILE* f, u8* buf) {
+    u8 h[0x20];
+    if (fseek(f, 0, SEEK_SET) != 0 || fread(h, 1, sizeof(h), f) != sizeof(h)) {
+        return -6;
+    }
+    uint32_t off = align64(le32(h)) + align64(le32(h + 8)) + align64(le32(h + 12)) + align64(le32(h + 16));
+    uint64_t size = (uint64_t)le32(h + 0x18) | (uint64_t)le32(h + 0x1C) << 32;
+    if (size < 0x600 || size > (8u << 20)) {
+        return -7;
+    }
+    mkdir("sdmc:/luma", 0777);
+    mkdir("sdmc:/luma/sysmodules", 0777);
+    const char* tmp = CTRDK_SV_SD_CXI ".tmp";
+    FILE* o = fopen(tmp, "wb");
+    if (o == NULL) {
+        return -8;
+    }
+    Result r = 0;
+    if (fseek(f, (long)off, SEEK_SET) != 0) {
+        r = -6;
+    }
+    for (uint64_t left = size; r == 0 && left > 0;) {
+        size_t want = left > CHUNK ? CHUNK : (size_t)left;
+        if (fread(buf, 1, want, f) != want) {
+            r = -6;
+        } else if (fwrite(buf, 1, want, o) != want) {
+            r = -9;
+        }
+        if (r == 0 && left == size && memcmp(buf + 0x100, "NCCH", 4) != 0) {
+            r = -10; /* not an NCCH: an encrypted or unusual CIA */
+        }
+        left -= want;
+    }
+    if (fclose(o) != 0 && r == 0) {
+        r = -9;
+    }
+    if (r == 0) {
+        remove(CTRDK_SV_SD_CXI);
+        if (rename(tmp, CTRDK_SV_SD_CXI) != 0) {
+            r = -11;
+        }
+    }
+    if (r != 0) {
+        remove(tmp);
+    }
+    return r;
 }
 
 /* ---- The configuration file: game=, port= and dir= are this app's; every other line is kept ---- */
@@ -195,29 +499,11 @@ static void write_config(uint64_t game, uint16_t port) {
     update_config(game, port ? port : CTRDK_SV_PORT, dir);
 }
 
-int32_t ctrdk_supervisor_install(const char* cia_path, uint64_t game_title_id, uint16_t port, CtrdkSvResult* out) {
-    memset(out, 0, sizeof(*out));
-    FILE* f = fopen(cia_path, "rb");
-    if (f == NULL) {
-        fail(out, "open", -1);
-        return out->result;
-    }
-    if (cia_title_id(f) != CTRDK_SV_TITLE_ID) {
-        fclose(f);
-        fail(out, "open", -2); /* not the supervisor: never install anything else to NAND from here */
-        return out->result;
-    }
-    bool known;
-    if (is_running(&known) || !known) {
-        pm_end(); /* the update path: the old one ends before its title is replaced */
-    }
-    u8* buf = malloc(CHUNK);
+static Result nand_install(FILE* f, u8* buf, CtrdkSvResult* out) {
     Result r = amInit();
-    if (buf == NULL || R_FAILED(r)) {
-        free(buf);
-        fclose(f);
-        fail(out, "am-start", buf == NULL ? -3 : r);
-        return out->result;
+    if (R_FAILED(r)) {
+        fail(out, "am-start", r);
+        return r;
     }
     Handle h = 0;
     r = AM_StartCiaInstall(MEDIATYPE_NAND, &h);
@@ -249,16 +535,58 @@ int32_t ctrdk_supervisor_install(const char* cia_path, uint64_t game_title_id, u
         }
     }
     amExit();
+    return out->stage != NULL ? out->result : 0;
+}
+
+int32_t ctrdk_supervisor_install(const char* cia_path, uint64_t game_title_id, uint16_t port, CtrdkSvResult* out) {
+    memset(out, 0, sizeof(*out));
+    bool use_nand = file_exists(CTRDK_SV_ALLOW_NAND);
+    if (!use_nand && !luma_ext_modules()) {
+        /* Without the option loader never looks at the SD file: an install would do nothing. */
+        fail(out, "luma-option", CTRDK_SV_ERR_LUMA_OPTION);
+        return out->result;
+    }
+    FILE* f = fopen(cia_path, "rb");
+    if (f == NULL) {
+        fail(out, "open", -1);
+        return out->result;
+    }
+    if (cia_title_id(f) != CTRDK_SV_TITLE_ID) {
+        fclose(f);
+        fail(out, "open", -2); /* not the supervisor: never install anything else from here */
+        return out->result;
+    }
+    bool known;
+    if (is_running(&known) || !known) {
+        pm_end(); /* the update path: the old one ends before its file or title is replaced */
+    }
+    u8* buf = malloc(CHUNK);
+    if (buf == NULL) {
+        fclose(f);
+        fail(out, "open", -3);
+        return out->result;
+    }
+    if (use_nand) {
+        nand_install(f, buf, out);
+    } else {
+        Result r = cia_to_sd_cxi(f, buf);
+        if (r != 0) {
+            fail(out, "sd-write", r);
+        }
+    }
     free(buf);
     fclose(f);
     if (out->stage != NULL) {
         return out->result;
     }
     write_config(game_title_id, port);
-    r = pm_start();
+    ctrdk_supervisor_clear_block(); /* a new module: it gets one guarded try */
+    CtrdkSvStatus st;
+    ctrdk_supervisor_status(&st);
+    Result r = guarded_start(&st);
     if (R_FAILED(r)) {
-        fail(out, "launch", r);
-        out->reboot_needed = true;
+        fail(out, r == CTRDK_SV_ERR_PREFLIGHT ? "preflight" : "launch", r);
+        out->reboot_needed = r != CTRDK_SV_ERR_PREFLIGHT;
         return out->result;
     }
     out->started = true;
@@ -268,24 +596,30 @@ int32_t ctrdk_supervisor_install(const char* cia_path, uint64_t game_title_id, u
 int32_t ctrdk_supervisor_uninstall(CtrdkSvResult* out) {
     memset(out, 0, sizeof(*out));
     pm_end(); /* not running is fine */
-    Result r = amInit();
-    if (R_SUCCEEDED(r)) {
-        r = AM_DeleteTitle(MEDIATYPE_NAND, CTRDK_SV_TITLE_ID);
-        amExit();
+    remove(CTRDK_SV_SD_CXI);
+    uint16_t v;
+    Result r = 0;
+    if (nand_installed(&v)) {
+        r = amInit();
+        if (R_SUCCEEDED(r)) {
+            r = AM_DeleteTitle(MEDIATYPE_NAND, CTRDK_SV_TITLE_ID);
+            amExit();
+        }
     }
     remove(CTRDK_SV_CONFIG);
+    ctrdk_supervisor_clear_block();
     if (R_FAILED(r)) {
         fail(out, "delete", r);
     }
     return out->result;
 }
 
-static volatile int s_installed = -1; /* the last ensure()'s view: -1 not looked, 0 no, 1 yes */
+static volatile int s_installed = -1; /* the last ensure()'s view: -1 not looked, 0 no (or blocked), 1 yes */
 
 int32_t ctrdk_supervisor_ensure(void) {
     CtrdkSvStatus st;
     ctrdk_supervisor_status(&st);
-    s_installed = st.installed ? 1 : 0;
+    s_installed = st.installed && st.blocked == CTRDK_SV_BLOCK_NONE ? 1 : 0;
     if (!st.installed) {
         return 0;
     }
@@ -298,7 +632,48 @@ int32_t ctrdk_supervisor_ensure(void) {
     if (st.running_known && st.running) {
         return 0;
     }
-    return pm_start(); /* PM returns at once for a title that already runs (Luma3DS pm, launch.c) */
+    return guarded_start(&st); /* PM returns at once for a title that already runs (Luma3DS pm, launch.c) */
+}
+
+/* ---- Power-on start and the debugger link ---- */
+
+int ctrdk_supervisor_autostart(int on, char* why, size_t n) {
+    bool known;
+    bool running = is_running(&known);
+    return ctrdk_sv_autostart_apply(on, running, why, n);
+}
+
+int32_t ctrdk_supervisor_snapshot(CtrdkSvThread* out, int max, uint32_t* snap_index) {
+    Handle h = 0;
+    bool reg = false;
+    if (R_FAILED(srvIsServiceRegistered(&reg, CTRDK_SV_SERVICE)) || !reg) {
+        return -1;
+    }
+    Result r = srvGetServiceHandle(&h, CTRDK_SV_SERVICE);
+    if (R_FAILED(r)) {
+        return r;
+    }
+    u32* c = getThreadCommandBuffer();
+    c[0] = IPC_MakeHeader(2, 0, 2);
+    c[1] = IPC_Desc_CurProcessId();
+    c[2] = 0; /* the kernel writes this process's ID here */
+    r = svcSendSyncRequest(h);
+    int n = 0;
+    if (R_SUCCEEDED(r)) {
+        r = (Result)c[1];
+        if (snap_index != NULL) {
+            *snap_index = c[2];
+        }
+        n = (int)c[3];
+        if (n > 14) {
+            n = 14;
+        }
+        for (int i = 0; i < n && i < max; i++) {
+            out[i] = (CtrdkSvThread){c[4 + 4 * i], c[5 + 4 * i], c[6 + 4 * i], c[7 + 4 * i]};
+        }
+    }
+    svcCloseHandle(h);
+    return R_FAILED(r) ? r : n;
 }
 
 /* ---- Heartbeat ---- */

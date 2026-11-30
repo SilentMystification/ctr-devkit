@@ -34,7 +34,8 @@ target_compile_options(ctrdk_perf PRIVATE ${CTRDK_FLAGS})
 
 # Supervisor client (development only, optional): install, start, check and remove the
 # supervisor system module from the app. The module itself: supervisor/CMakeLists.txt.
-add_library(ctrdk_supervisor_client STATIC "${CMAKE_CURRENT_LIST_DIR}/supervisor/client.c")
+add_library(ctrdk_supervisor_client STATIC "${CMAKE_CURRENT_LIST_DIR}/supervisor/client.c"
+    "${CMAKE_CURRENT_LIST_DIR}/supervisor/autostart.c")
 target_include_directories(ctrdk_supervisor_client PUBLIC "${CMAKE_CURRENT_LIST_DIR}/include")
 target_compile_options(ctrdk_supervisor_client PRIVATE ${CTRDK_FLAGS})
 

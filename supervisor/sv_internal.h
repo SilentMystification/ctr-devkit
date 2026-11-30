@@ -23,6 +23,8 @@ typedef struct {
     uint32_t launch_flags;    /* PM launch flags */
     bool ndm_hold;            /* hold NDM's infrastructure state */
     bool log_file;            /* append to CTRDK_SV_LOG */
+    bool debug;               /* the debugger commands and the hang snapshot (default on) */
+    bool snap_on_hang;        /* a thread snapshot before each watchdog relaunch (default on) */
     const char* kind;         /* "sysmodule" or "app" */
     const char* version;      /* build stamp */
 } SvConfig;
@@ -61,6 +63,7 @@ void sv_hb_get(SvBeat* out);
 int32_t sv_hb_result(void); /* the registration's result */
 uint32_t sv_hb_sessions(void);
 void sv_hb_set_watch(uint32_t secs);
+void sv_hb_set_debug(bool on); /* command 2 (the app's snapshot request) on or off */
 
 /* ---- actions.c: what the supervisor does to the game and the system ---- */
 int sv_game_state(uint64_t tid, uint32_t* pid); /* SV_GAME_* (policy.h) */
@@ -78,5 +81,26 @@ int32_t sv_reboot(uint64_t tid, bool hard, char* report, size_t n);
 int32_t sv_ndm_hold(bool on);
 
 #define SV_LAUNCH_ARGS_FILE "sdmc:/3ds/ctrdk-launch-args.txt"
+
+/* ---- dbg.c: the debugger (docs/CTR_DEVKIT_PLAN.md "Debugger") ---- */
+#define SV_SNAP_DIR "sdmc:/3ds/ctrdk/snap"
+#define SV_SNAP_KEEP 16 /* snap_NNN.txt files kept */
+typedef void (*SvDbgLine)(void* user, const char* line);
+typedef struct {
+    uint32_t tid, pc, lr, sp;
+} SvDbgThread;
+/* Attaches to pid, writes every thread's registers and the first stack_bytes (<= 1024) of its stack
+ * as "snap"/"thread"/"regs"/"stack" lines to out (when set) and to a new SV_SNAP_DIR file (save;
+ * its path in path), fills brief (tid, pc, lr, sp per thread), detaches. The game is stopped for
+ * the time it takes (logged; tens of ms). Returns 0 or the attach result. */
+int32_t sv_dbg_snapshot(uint32_t pid, const char* why, uint32_t stack_bytes, bool save, SvDbgLine out, void* user,
+                        SvDbgThread* brief, int* nbrief, int max_brief, char* path, size_t path_n);
+/* gdb: attach to a running pid, or launch tid suspended at its entry (NS launch with PM's debug
+ * queue), then serve the GDB remote protocol on fd until gdb detaches or goes away. The game is
+ * always detached (running) afterwards. */
+int32_t sv_dbg_attach_pid(uint32_t pid);
+int32_t sv_dbg_launch_attach(const SvConfig* cfg, uint64_t tid, const char* switches, char* report, size_t n);
+int sv_dbg_gdb_serve(int fd);
+void sv_dbg_detach_all(void);
 
 #endif

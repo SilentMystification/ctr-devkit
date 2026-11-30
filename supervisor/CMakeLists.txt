@@ -22,6 +22,9 @@ set(sv_common
     "${CMAKE_CURRENT_LIST_DIR}/actions.c"
     "${CMAKE_CURRENT_LIST_DIR}/hb.c"
     "${CMAKE_CURRENT_LIST_DIR}/policy.c"
+    "${CMAKE_CURRENT_LIST_DIR}/dbg.c"
+    "${CMAKE_CURRENT_LIST_DIR}/gdbstub.c"
+    "${CMAKE_CURRENT_LIST_DIR}/autostart.c"
     "${CMAKE_CURRENT_LIST_DIR}/../devupdate/proto.c")
 
 # The system module.

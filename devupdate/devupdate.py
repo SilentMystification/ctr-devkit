@@ -16,6 +16,11 @@
                  | files get|ls PATH [-o FILE] | log [--prev|--crash|--sv] | watch N | reboot [--hard|--dry]
                  | exit | self-update SUPERVISOR.CIA   [--sv-port 5051]
     devupdate.py loop manifest.json [--run NAME]      the unattended runner (supervisor first, 5050 fallback)
+    devupdate.py luma-dumps [--sv] [--elf E --process NAME] [--parse FILE...]   Luma3DS exception dumps
+    devupdate.py supervisor title TID [SWITCHES] | autostart on|off|status | check MODULE.cia
+    devupdate.py debug snap [--stack N] | snaps | symbolize FILE... | gdb [--hang|--crash] [--launch]
+                 [--read SYM[:N]] [--break 'LOC [if COND]'] [--script F] [--interactive] | pipe | serve
+                 (the supervisor's debugger; --elf E or --build N picks the ELF from --elf-dir build/elfs)
 
 The console runs an app with devupdate_start() (or the bootstrap 3dsx).
 --ip defaults to $N3DS_IP, --port to 5050. Development use only.
@@ -66,7 +71,7 @@ VERSION = 1
 CMD = {"ping": 1, "push": 2, "restart": 3, "report": 4, "launch": 5, "files": 6, "queue": 7,
        # 0x100 and up: the supervisor's own commands (libs/ctr-devkit/supervisor/, include/ctrdk/supervisor.h)
        "sv_status": 0x101, "sv_terminate": 0x102, "sv_launch": 0x103, "sv_watch": 0x104, "sv_reboot": 0x105,
-       "sv_exit": 0x106}
+       "sv_exit": 0x106, "sv_title": 0x107, "sv_snap": 0x108, "sv_gdb": 0x109, "sv_autostart": 0x10A}
 SV_TITLE_ID = 0x0004013000FD8A02  # CTRDK_SV_TITLE_ID: a push of this title is the supervisor's self-update
 SV_PORT = 5051
 FLAG_RELAUNCH, FLAG_LAUNCH, FLAG_VERSION, FLAG_STAGE = 1, 2, 4, 8
@@ -1085,6 +1090,21 @@ def cmd_supervisor(args):
             last, lines = sv_request(args, cmd, argtext, timeout=max(args.timeout, 20))
         elif act == "launch":
             last, lines = sv_request(args, "sv_launch", " ".join(rest) or args.switches, timeout=max(args.timeout, 30))
+        elif act == "title":
+            if not rest:
+                raise SystemExit("devupdate: supervisor title <16 hex digits> [switches]")
+            last, lines = sv_request(args, "sv_title", " ".join(rest), timeout=max(args.timeout, 30))
+        elif act == "autostart":
+            word = rest[0] if rest else "status"
+            if word not in ("on", "off", "status"):
+                raise SystemExit("devupdate: supervisor autostart on|off|status")
+            last, lines = sv_request(args, "sv_autostart", word)
+        elif act == "check":
+            if len(rest) != 1:
+                raise SystemExit("devupdate: supervisor check <module.cia|.cxi>")
+            sys.path.insert(0, str(HERE))
+            import svcheck  # noqa: E402
+            return svcheck.main([rest[0]])
         elif act == "watch":
             if len(rest) != 1 or not rest[0].isdigit():
                 raise SystemExit("devupdate: supervisor watch N (seconds; 0 = off)")
@@ -1099,6 +1119,12 @@ def cmd_supervisor(args):
             if (act == "self-update") != (tid == SV_TITLE_ID):
                 raise SystemExit(f"devupdate: {rest[0]} has title {tid:016x}: "
                                  + ("not the supervisor's" if act == "self-update" else "the supervisor's (use self-update)"))
+            if tid == SV_TITLE_ID:
+                sys.path.insert(0, str(HERE))
+                import svcheck  # noqa: E402
+                if svcheck.main([rest[0]]) != 0:
+                    print("devupdate: refused: Luma3DS's loader would not load this module (svcheck above)")
+                    return 1
             a = sv_args(args, max(args.timeout, 60))
             last, _ = push(a, rest[0], 0, args.switches)
             return finish(last)
@@ -1302,8 +1328,43 @@ def loop_collect(args, e, outdir, log):
             except (RuntimeError, OSError):
                 pass
         break
+    # The supervisor's thread snapshots (a watchdog relaunch takes one first) and Luma3DS's exception
+    # dumps that are new since the run began.
+    for remote, sub in (("@sv/snap", "snap"), ("@luma/arm11", "luma_arm11"), ("@luma/arm9", "luma_arm9")):
+        for a in srcs:
+            try:
+                items = files_ls(a, remote)
+            except (RuntimeError, OSError):
+                continue
+            for is_dir, size, name in items:
+                key = (remote, name, size)
+                if is_dir or key in LOOP_SEEN:
+                    continue
+                LOOP_SEEN.add(key)
+                try:
+                    (outdir / sub).mkdir(exist_ok=True)
+                    (outdir / sub / name).write_bytes(files_get(a, f"{remote}/{name}"))
+                    got.append(f"{sub}/{name}")
+                except (RuntimeError, OSError):
+                    pass
+            break
     log(f"collected {len(got)} files: {' '.join(got) or 'none'}")
     return got
+
+
+LOOP_SEEN = set()  # (folder, name, size) of snapshots and dumps already on the console or collected
+
+
+def loop_baseline(args):
+    """Marks the snapshots and Luma dumps already on the console, so entries collect only new ones."""
+    for remote in ("@sv/snap", "@luma/arm11", "@luma/arm9"):
+        for a in (sv_args(args, 30), args):
+            try:
+                for is_dir, size, name in files_ls(a, remote):
+                    LOOP_SEEN.add((remote, name, size))
+            except (RuntimeError, OSError):
+                continue
+            break
 
 
 def cmd_loop(args):
@@ -1336,6 +1397,7 @@ def cmd_loop(args):
     if not results.exists():
         results.write_text("index\tname\tresult\tdetail\tpush\tstart_s\trun_s\tfiles\n")
     print(f"devupdate: loop {len(entries)} entries -> {rundir}")
+    loop_baseline(args)
     rows = []
     current, last_status = None, None
     try:
@@ -1732,6 +1794,161 @@ def selftest_loop():
     return fails, count
 
 
+def cmd_luma_dumps(args):
+    """Luma3DS's exception dumps from the console (read-only "@luma/" root of devupdate's files
+    command, or the supervisor's with --sv), saved under --out and printed parsed (lumadump.py)."""
+    sys.path.insert(0, str(HERE))
+    import lumadump  # noqa: E402
+    if args.parse:
+        return lumadump.main([*args.parse] + (["--elf", args.elf] if args.elf else [])
+                             + (["--process", args.process] if args.process else [])
+                             + (["--title", args.title] if args.title else []))
+    a = sv_args(args) if args.sv else args
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    got = []
+    for cpu in ("arm11", "arm9"):
+        try:
+            entries = files_ls(a, f"@luma/{cpu}")
+        except RuntimeError as e:
+            print(f"devupdate: luma-dumps: {cpu}: {e}")
+            continue
+        names = sorted(n for d, _, n in entries if not d and n.endswith(".dmp"))
+        if args.last:
+            names = names[-args.last:]
+        for n in names:
+            dest = out / cpu / n
+            if not dest.exists() or args.refresh:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(files_get(a, f"@luma/{cpu}/{n}"))
+            got.append(dest)
+    if not got:
+        print("devupdate: luma-dumps: no dumps on the console")
+        return 0
+    syms = lumadump.Symbols(args.elf) if args.elf else None
+    title = int(args.title, 16) if args.title else None
+    for pth in got:
+        try:
+            print(lumadump.format_dump(lumadump.parse(pth.read_bytes()), f"{pth.parent.name}/{pth.name}", syms,
+                                       args.process, title))
+        except lumadump.DumpError as e:
+            print(f"{pth}: {e}")
+    print(f"devupdate: {len(got)} dump(s) in {out}")
+    return 0
+
+
+def dbg_elf(args):
+    """The ELF for symbols: --elf, else --build in --elf-dir, else the newest there (said so)."""
+    sys.path.insert(0, str(HERE))
+    import ctrdk_dbg  # noqa: E402
+    path = args.elf
+    if not path and args.elf_dir:
+        p = ctrdk_dbg.find_elf(args.elf_dir, args.build)
+        if p is not None:
+            path = str(p)
+            if not args.build:
+                print(f"devupdate: debug: no --elf/--build: using the newest ELF {p}", file=sys.stderr)
+    if not path:
+        return None
+    try:
+        return ctrdk_dbg.Elf(path)
+    except (OSError, ValueError) as e:
+        print(f"devupdate: debug: {e}", file=sys.stderr)
+        return None
+
+
+def dbg_gdb_request(args):
+    if args.launch:
+        text = ("launch " + (args.switches or "")).strip()
+    else:
+        text = f"pid={args.pid}" if args.pid else ""
+    b = switch_bytes(text)
+    return header("sv_gdb", args=b, token=args.token) + b
+
+
+def cmd_debug(args):
+    """The supervisor's debugger (docs/CTR_DEVKIT_PLAN.md "Debugger")."""
+    sys.path.insert(0, str(HERE))
+    import ctrdk_dbg  # noqa: E402
+    act = args.action
+    a = sv_args(args)
+    if act == "symbolize":
+        elf = dbg_elf(args)
+        for f in args.paths:
+            print(ctrdk_dbg.format_snap(ctrdk_dbg.parse_snap(Path(f).read_text()), elf))
+        return 0
+    if act == "snap":
+        last, lines = sv_request(args, "sv_snap", f"stack={args.stack}", timeout=max(args.timeout, 30))
+        text = "\n".join(lines) + "\n"
+        if args.out:
+            Path(args.out).write_text(text)
+        print(ctrdk_dbg.format_snap(ctrdk_dbg.parse_snap(text), dbg_elf(args)))
+        return finish(last)
+    if act == "snaps":
+        out = Path(args.out or "build/snaps")
+        out.mkdir(parents=True, exist_ok=True)
+        got = []
+        for d, _, n in files_ls(a, "@sv/snap"):
+            if not d and n.startswith("snap_"):
+                dest = out / n
+                dest.write_bytes(files_get(a, f"@sv/snap/{n}"))
+                got.append(dest)
+        print(f"devupdate: {len(got)} snapshot(s) in {out}")
+        if got:
+            newest = max(got, key=lambda p: p.name)
+            print(ctrdk_dbg.format_snap(ctrdk_dbg.parse_snap(newest.read_text()), dbg_elf(args)))
+        return 0
+    connect = lambda: socket.create_connection((a.ip, a.port), timeout=a.timeout)  # noqa: E731
+    say = lambda line: print(f"supervisor: {line}", file=sys.stderr)  # noqa: E731
+    if act == "pipe":
+        try:
+            s = ctrdk_dbg.open_gdb(connect, dbg_gdb_request(args), timeout=max(args.timeout, 60), log=say)
+        except (OSError, RuntimeError) as e:
+            print(f"devupdate: debug pipe: {e}", file=sys.stderr)
+            return 1
+        ctrdk_dbg.relay(s, sys.stdin.fileno(), sys.stdout.fileno())
+        return 0
+    if act == "serve":
+        ls = ctrdk_dbg.listen_once(args.listen)
+        print(f"devupdate: debug serve: waiting for one RSP client on 127.0.0.1:{args.listen} "
+              f"(gdb: target remote :{args.listen})", file=sys.stderr)
+        conn, _ = ls.accept()
+        ls.close()
+        try:
+            s = ctrdk_dbg.open_gdb(connect, dbg_gdb_request(args), timeout=max(args.timeout, 60), log=say)
+        except (OSError, RuntimeError) as e:
+            print(f"devupdate: debug serve: {e}", file=sys.stderr)
+            conn.close()
+            return 1
+        ctrdk_dbg.relay(s, conn.fileno(), conn.fileno())
+        conn.close()
+        return 0
+    if act == "gdb":
+        import shlex
+        pipe = [sys.executable, str(Path(__file__).resolve()), "--ip", a.ip, "--timeout", str(a.timeout)]
+        if args.token:
+            pipe += ["--token", args.token]
+        pipe += ["debug", "pipe", "--sv-port", str(a.port)]
+        if args.launch:
+            pipe += ["--launch", "--switches", args.switches or ""]
+        if args.pid:
+            pipe += ["--pid", str(args.pid)]
+        remote = " ".join(shlex.quote(x) for x in pipe)
+        elf = dbg_elf(args)
+        if args.interactive:
+            gdb = ctrdk_dbg.find_tool("arm-none-eabi-gdb") or "gdb-multiarch"
+            cmd = [gdb] + ([elf.path] if elf else []) + ["-ex", f"target remote | {remote}"]
+            return subprocess.call(cmd)
+        mode = "crash" if args.crash else "hang" if args.hang else (
+            "none" if (args.read or args.brk or args.script) else "hang")
+        cmds = ctrdk_dbg.gdb_commands(mode, args.read or (), args.brk or (), args.script, args.hits)
+        code, text = ctrdk_dbg.run_gdb_batch(elf.path if elf else None, remote, cmds, timeout=args.gdb_timeout)
+        if args.out:
+            Path(args.out).write_text(text)
+        return 0 if code == 0 else 1
+    raise SystemExit(f"devupdate: unknown debug action {act}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ip", default=os.environ.get("N3DS_IP"), help="console address (default $N3DS_IP)")
@@ -1788,7 +2005,7 @@ def main():
     sv_port_default = int(os.environ.get("CTRDK_SV_PORT", SV_PORT))
     p = sub.add_parser("supervisor", help="the supervisor system module on --sv-port (5051)")
     p.add_argument("action", choices=["ping", "status", "terminate", "launch", "push", "files", "log", "watch",
-                                      "reboot", "exit", "self-update"])
+                                      "reboot", "exit", "self-update", "title", "autostart", "check"])
     p.add_argument("rest", nargs="*", help="launch: switches; push/self-update: the CIA; files: get|ls PATH; watch: N")
     p.add_argument("--switches", default="", help="push, launch: the switches for the launch")
     p.add_argument("--gpureset", type=int, choices=[0, 1, 2], help="terminate: the GPU reset level for this call")
@@ -1807,6 +2024,38 @@ def main():
     p.add_argument("--run", help="the run's folder name under build/loop/ (default: the time)")
     p.add_argument("--out", help="the folder for runs (default build/loop)")
     p.add_argument("--sv-port", type=int, default=sv_port_default)
+    p = sub.add_parser("luma-dumps", help="Luma3DS exception dumps (sdmc:/luma/dumps, read-only): pull and parse")
+    p.add_argument("--out", default="build/luma_dumps", help="local folder (arm11/, arm9/)")
+    p.add_argument("--sv", action="store_true", help="through the supervisor (--sv-port) instead of the app's devupdate")
+    p.add_argument("--sv-port", type=int, default=sv_port_default)
+    p.add_argument("--last", type=int, default=0, help="only the newest N per CPU")
+    p.add_argument("--refresh", action="store_true", help="download files already saved again")
+    p.add_argument("--elf", help="symbolize the dumps of this ELF's process (e.g. build/elfs/<build>_<commit>.elf)")
+    p.add_argument("--process", help="the ELF's process name in the dump (default: every ARM11 dump)")
+    p.add_argument("--title", help="the ELF's title ID (hex) instead of --process")
+    p.add_argument("--parse", nargs="+", help="parse these local .dmp files only (no console)")
+    p = sub.add_parser("debug", help="the supervisor's debugger: thread snapshots and GDB (--sv-port)")
+    p.add_argument("action", choices=["snap", "snaps", "symbolize", "gdb", "pipe", "serve"])
+    p.add_argument("paths", nargs="*", help="symbolize: snapshot files")
+    p.add_argument("--sv-port", type=int, default=sv_port_default)
+    p.add_argument("--elf", help="the build's ELF (symbols)")
+    p.add_argument("--build", help='pick the ELF in --elf-dir by build ("747", "747_a5373b9a", "#747 a5373b9a")')
+    p.add_argument("--elf-dir", default="build/elfs", help="archived ELFs <build>_<commit>.elf (default build/elfs)")
+    p.add_argument("--stack", type=int, default=256, help="snap: stack bytes per thread (at most 1024)")
+    p.add_argument("-o", "--out", help="snap: the raw lines; snaps: the folder; gdb: the session text")
+    p.add_argument("--launch", action="store_true", help="gdb/pipe/serve: start the game under the debugger, stopped at "
+                                                         "its entry (boot crashes)")
+    p.add_argument("--switches", default="", help="--launch: the game's switches")
+    p.add_argument("--pid", type=int, default=0, help="gdb/pipe/serve: attach to this process instead of the game")
+    p.add_argument("--hang", action="store_true", help="gdb: every thread's backtrace and registers, then detach")
+    p.add_argument("--crash", action="store_true", help="gdb: run to the next fault or stop, report it, detach")
+    p.add_argument("--read", action="append", help="gdb: read SYM[:WORDS] (or 0xADDR[:WORDS]); repeatable")
+    p.add_argument("--break", dest="brk", action="append", help="gdb: a breakpoint 'LOC [if COND]'; repeatable")
+    p.add_argument("--hits", type=int, default=1, help="gdb --break: detach after this many hits in all")
+    p.add_argument("--script", help="gdb: more gdb commands from this file")
+    p.add_argument("--gdb-timeout", type=float, default=120, help="gdb: end the session after this many seconds")
+    p.add_argument("--interactive", action="store_true", help="gdb: an interactive gdb on the same link")
+    p.add_argument("--listen", type=int, default=2345, help="serve: the local TCP port for the RSP client")
     p = sub.add_parser("azahar-session", help="one long-lived headless Azahar for the same commands (--ip 127.0.0.1)")
     p.add_argument("action", choices=["start", "stop", "status", "supervise"])
     p.add_argument("--supervise", action="store_true",
@@ -1825,12 +2074,19 @@ def main():
         return cmd_azahar_session(args)
     if args.cmd == "selftest":
         return cmd_selftest(args)
+    if args.cmd == "luma-dumps" and args.parse:
+        return cmd_luma_dumps(args)
+    if args.cmd == "debug" and args.action == "symbolize":
+        return cmd_debug(args)
+    if args.cmd == "supervisor" and args.action == "check":
+        return cmd_supervisor(args)
     if not args.ip:
         ap.error("give --ip or set N3DS_IP (Azahar: --ip 127.0.0.1)")
     try:
         return {"ping": cmd_ping, "push": cmd_push, "restart": cmd_restart, "report": cmd_report,
                 "launch": cmd_launch, "bootstrap": cmd_bootstrap, "files": cmd_files, "queue": cmd_queue,
-                "log": cmd_log, "supervisor": cmd_supervisor, "loop": cmd_loop}[args.cmd](args)
+                "log": cmd_log, "supervisor": cmd_supervisor, "loop": cmd_loop,
+                "luma-dumps": cmd_luma_dumps, "debug": cmd_debug}[args.cmd](args)
     except OSError as e:
         print(f"devupdate: no connection to {args.ip}:{args.port}: {e}")
         return 2

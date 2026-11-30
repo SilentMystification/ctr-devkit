@@ -16,6 +16,7 @@
  * Copyright (c) the ctr-devkit authors
  */
 #include <malloc.h>
+#include <stdio.h>
 #include <string.h>
 
 #include <3ds.h>
@@ -123,9 +124,39 @@ static void server_main(void* arg) {
     sv_serve(&s_cfg, &s_quit);
 }
 
+/* A start at power-on (the autostart ExHeader dependency, include/ctrdk/supervisor.h) ends at once
+ * when the owner asks: CTRDK_SV_NOAUTOSTART exists, or L+R are held. "At power-on": the system tick
+ * says less than BOOT_WINDOW_S since the console started (a start from the app comes later). */
+#define BOOT_WINDOW_S 90
+
+static bool boot_escape(void) {
+    if (svcGetSystemTick() > (u64)BOOT_WINDOW_S * SYSCLOCK_ARM11) {
+        return false;
+    }
+    FILE* f = fopen(CTRDK_SV_NOAUTOSTART, "r");
+    if (f != NULL) {
+        fclose(f);
+        return true;
+    }
+    bool held = false;
+    bool reg = false;
+    if (R_SUCCEEDED(srvIsServiceRegistered(&reg, "hid:USER")) && reg && R_SUCCEEDED(hidInit())) {
+        for (int i = 0; i < 5 && !held; i++) { /* hid fills its shared memory every few ms */
+            svcSleepThread(20000000LL);
+            hidScanInput();
+            held = (hidKeysHeld() & (KEY_L | KEY_R)) == (KEY_L | KEY_R);
+        }
+        hidExit();
+    }
+    return held;
+}
+
 int main(void) {
     sv_server_init_clock();
     sv_guard_thread(0);
+    if (boot_escape()) {
+        return 0; /* nothing started yet: no log, no network, no service */
+    }
     /* No service request may wait for a free session (pm:app has 4 system-wide): a full port fails at once. */
     srvSetBlockingPolicy(true);
     s_cfg.kind = "sysmodule";
@@ -140,6 +171,7 @@ int main(void) {
         sv_log("supervisor: NDM infrastructure hold: %08lx", (unsigned long)sv_ndm_hold(true));
     }
     sv_hb_start(); /* before the network: heartbeats count from the game's first frame */
+    sv_hb_set_debug(s_cfg.debug);
 
     Handle notif = 0;
     if (R_FAILED(srvEnableNotification(&notif))) {

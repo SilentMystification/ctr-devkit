@@ -13,7 +13,9 @@
  *   rm <path>    remove a file
  * Paths are relative to files_dir: letters, digits and . _ - + /, no "..".
  * A leading "@/" selects the read-only files_ro_dir instead: only get and ls
- * (put and rm answer "error 20 read-only").
+ * (put and rm answer "error 20 read-only"). A leading "@luma/" (or "@luma")
+ * selects Luma3DS's exception dump folder sdmc:/luma/dumps, read-only too
+ * (arm11/ and arm9/ crash_dump_*.dmp: `devupdate.py luma-dumps`).
  */
 #include <dirent.h>
 #include <errno.h>
@@ -198,15 +200,18 @@ bool du_files_path(char* out, size_t n, const char* rel) {
     return w > 0 && (size_t)w < n;
 }
 
+#define LUMA_DUMPS_DIR "sdmc:/luma/dumps"
+static bool s_ro_luma; /* this request's read-only root is LUMA_DUMPS_DIR (the server thread only) */
+
 bool du_files_ro_path(char* out, size_t n, const char* rel) {
-    if (!du_files_ro_enabled()) {
+    const char* root = s_ro_luma ? LUMA_DUMPS_DIR : du_cfg()->files_ro_dir;
+    if (!s_ro_luma && !du_files_ro_enabled()) {
         return false;
     }
     if (rel[0] != '\0' && !du_rel_ok(rel)) {
         return false;
     }
-    int w = rel[0] != '\0' ? snprintf(out, n, "%s/%s", du_cfg()->files_ro_dir, rel)
-                           : snprintf(out, n, "%s", du_cfg()->files_ro_dir);
+    int w = rel[0] != '\0' ? snprintf(out, n, "%s/%s", root, rel) : snprintf(out, n, "%s", root);
     return w > 0 && (size_t)w < n;
 }
 
@@ -378,10 +383,14 @@ void du_cmd_files(int fd, const char* args, uint32_t size, uint32_t crc) {
         rel = args + n + 1;
     }
     bool ro = rel[0] == '@' && rel[1] == '/'; /* "@/<path>": files_ro_dir */
+    s_ro_luma = strncmp(rel, "@luma/", 6) == 0 || strcmp(rel, "@luma") == 0; /* Luma3DS's dumps, read-only */
     if (ro) {
         rel += 2;
+    } else if (s_ro_luma) {
+        ro = true;
+        rel += rel[5] == '/' ? 6 : 5;
     }
-    if (ro ? !du_files_ro_enabled() : !du_files_enabled()) {
+    if (!s_ro_luma && (ro ? !du_files_ro_enabled() : !du_files_enabled())) {
         du_send_line(fd, ro ? "error 19 this app has no read-only files folder" : "error 19 this app has no files folder");
         return;
     }

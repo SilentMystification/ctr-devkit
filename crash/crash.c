@@ -463,6 +463,44 @@ static int dump_threads(int stuck, u32* ctx_out) {
     return got_stuck;
 }
 
+/* The threads' registers from a debugger outside the process (CrashConfig.remote_threads), named by
+ * the registered threads' IDs. The stuck thread's pc, lr and sp go to ctx_out (r13-r15). */
+static int remote_dump(int stuck, u32* ctx_out) {
+    static CrashRemoteThread t[16];
+    uint32_t snap = 0;
+    STAGE("remote threads");
+    int n = s_cfg.remote_threads(t, 16, &snap, s_cfg.user);
+    if (n < 0) {
+        crash_printf("[CRASH] remote threads: failed (%08lx)", (unsigned long)n);
+        return 0;
+    }
+    crash_printf("[CRASH] remote threads: %d (debugger snapshot snap_%03lu)", n, (unsigned long)snap);
+    u32 stuck_id = 0;
+    if (stuck >= 0 && stuck < MAX_THREADS && s_stacks[stuck].handle != 0) {
+        svcGetThreadId(&stuck_id, s_stacks[stuck].handle);
+    }
+    int got = 0;
+    for (int i = 0; i < n && i < 16; i++) {
+        const char* name = "?";
+        for (int k = 0; k < s_nstacks && k < MAX_THREADS; k++) {
+            u32 id = 0;
+            if (s_stacks[k].handle != 0 && R_SUCCEEDED(svcGetThreadId(&id, s_stacks[k].handle)) && id == t[i].tid) {
+                name = s_stacks[k].name;
+            }
+        }
+        bool is_stuck = stuck_id != 0 && t[i].tid == stuck_id;
+        crash_printf("[CRASH] thread %s%s: tid=%lu pc=%08lx lr=%08lx sp=%08lx (remote)", name, is_stuck ? " (stuck)" : "",
+                     (unsigned long)t[i].tid, (unsigned long)t[i].pc, (unsigned long)t[i].lr, (unsigned long)t[i].sp);
+        if (is_stuck) {
+            ctx_out[13] = t[i].sp;
+            ctx_out[14] = t[i].lr;
+            ctx_out[15] = t[i].pc;
+            got = 1;
+        }
+    }
+    return got;
+}
+
 static PrintConsole s_top_con, s_bot_con;
 
 static const char* base_name(const char* path) {
@@ -650,7 +688,11 @@ static void crash_report(CrashInfo* ci, int thread_dump_stuck) {
         } else {
             crash_printf("[CRASH] the watchdog does not know which thread is stuck");
         }
-        if (dump_threads(stuck, ctx)) {
+        int got = dump_threads(stuck, ctx);
+        if (!got && s_cfg.remote_threads != NULL) {
+            got = remote_dump(stuck, ctx);
+        }
+        if (got) {
             ci->pc = ctx[15];
             ci->lr = ctx[14];
             ci->sp = ctx[13];

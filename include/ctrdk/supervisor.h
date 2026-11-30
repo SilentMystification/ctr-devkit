@@ -12,6 +12,7 @@
 #define CTRDK_SUPERVISOR_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -56,19 +57,107 @@ enum {
     CTRDK_SV_CMD_WATCH = 0x104,
     CTRDK_SV_CMD_REBOOT = 0x105,
     CTRDK_SV_CMD_EXIT = 0x106,
+    CTRDK_SV_CMD_TITLE = 0x107,     /* launch another title (ftpd, ...) */
+    CTRDK_SV_CMD_SNAP = 0x108,      /* debugger: thread snapshot of the game */
+    CTRDK_SV_CMD_GDB = 0x109,       /* debugger: GDB remote protocol on the socket */
+    CTRDK_SV_CMD_AUTOSTART = 0x10A, /* the power-on start switch */
 };
+
+/* ---- Power-on start (docs/CTR_DEVKIT_PLAN.md "Supervisor: autostart"; default off) ----
+ *
+ * Luma3DS starts no extra module at boot (F2). The one hook is its ExHeader override: with "Enable
+ * game patching" on, loader takes /luma/titles/<TID>/exheader.bin for that title (loader.c
+ * GetProgramInfoImpl, patcher.c loadTitleExheaderInfo), and PM loads every dependency listed there
+ * before the title (pm launch.c loadWithDependencies). So "on" writes the HOME Menu's ExHeader with
+ * the supervisor added as a dependency; "off" removes the file. The HOME Menu's ExHeader is not
+ * readable from an app: the owner dumps it once (GodMode9) to CTRDK_SV_AUTOSTART_BASE.
+ * Escapes, so a bad module never blocks the console's boot:
+ *   - Luma3DS's boot menu (hold SELECT at power-on): turn off "Enable game patching" (no override
+ *     is read) or "Enable loading external FIRMs and modules" (no SD module is loaded);
+ *   - hold L+R at power-on: the supervisor ends at once when it was started at boot;
+ *   - CTRDK_SV_NOAUTOSTART present: the same, and "on" is refused;
+ *   - "on" is refused unless the module runs now from the SD route (it loaded and started once). */
+#define CTRDK_SV_AUTOSTART "sdmc:/3ds/ctrdk/autostart"
+#define CTRDK_SV_NOAUTOSTART "sdmc:/3ds/ctrdk/noautostart"
+#define CTRDK_SV_AUTOSTART_BASE "sdmc:/3ds/ctrdk/autostart_base_exheader.bin"
+
+/* on 1: enable, 0: disable, -1: only report. Returns 1 on, 0 off, or a negative error; why gets one
+ * line (the override's path, or why "on" was refused). */
+int ctrdk_supervisor_autostart(int on, char* why, size_t n);
+/* The same, shared by the client and the module (supervisor/autostart.c); running: the module runs. */
+int ctrdk_sv_autostart_apply(int on, bool running, char* why, size_t n);
+
+/* ---- Debugger link from the app (docs/CTR_DEVKIT_PLAN.md "Debugger") ---- */
+
+typedef struct {
+    uint32_t tid, pc, lr, sp;
+} CtrdkSvThread;
+
+/* Asks the supervisor for a thread snapshot of this process (service command 2): it attaches as a
+ * debugger, saves every thread's registers and stack top to sdmc:/3ds/ctrdk/snap/snap_NNN.txt,
+ * detaches, and returns here. For a hang report: the kernel's svcGetThreadContext is a stub, so the
+ * app cannot read its own other threads' registers. Blocks the calling thread for the snapshot
+ * (tens of ms); every other thread of the process is stopped meanwhile. Fills up to max entries;
+ * returns the thread count (>= 0), or a negative result (no supervisor, attach failed). snap_index
+ * gets NNN. */
+int32_t ctrdk_supervisor_snapshot(CtrdkSvThread* out, int max, uint32_t* snap_index);
 
 /* Heartbeat flags. */
 #define CTRDK_SV_HB_PAUSED 1u   /* a menu or an update holds the game loop (never "hung") */
 #define CTRDK_SV_HB_LOADING 2u  /* a load (the watchdog limit is 4 times longer) */
 #define CTRDK_SV_HB_RECOVERY 4u /* the crash screen waits for the PC (never "hung") */
 
+/* ---- Boot safety (docs/CTR_DEVKIT_PLAN.md "Supervisor: boot safety") ----
+ *
+ * A system module is loaded by Luma3DS's loader, and every load failure there (a code read, a
+ * size check, svcCreateProcess) ends in loader's panic(): the whole console stops, and the app
+ * that asked never gets an answer. So the client never starts the supervisor blind:
+ *   - CTRDK_SV_KILL present: never started (the owner's switch; create it with any file manager);
+ *   - CTRDK_SV_PENDING present: the last start never returned (the console died in it): never
+ *     started again until an install, an uninstall or ctrdk_supervisor_clear_block();
+ *   - a preflight reads the module the way loader will and checks what loader checks first; a
+ *     failure is written to CTRDK_SV_FAILED and nothing is started;
+ *   - only then CTRDK_SV_PENDING is written, PM starts the module, and the marker is removed.
+ *
+ * Where the module comes from (the "route"):
+ *   SD   (the default) CTRDK_SV_SD_CXI, which Luma3DS's loader uses for this title when its option
+ *        "Enable loading external FIRMs and modules" is on (loader.c RegisterProgram). The loader
+ *        reads that file itself: no title database, no FS content archive.
+ *   NAND the AM-installed title. Used only when CTRDK_SV_ALLOW_NAND exists: on the owner's New 3DS
+ *        loader failed to read this title's code from NAND (2026-11-30, FS result 0xE0C046F8). */
+#define CTRDK_SV_SD_CXI "sdmc:/luma/sysmodules/0004013000FD8A02.cxi"
+#define CTRDK_SV_PENDING "sdmc:/3ds/ctrdk/sv_launch.pending"
+#define CTRDK_SV_FAILED "sdmc:/3ds/ctrdk/sv_launch.failed"
+#define CTRDK_SV_KILL "sdmc:/3ds/ctrdk/nosupervisor"
+#define CTRDK_SV_ALLOW_NAND "sdmc:/3ds/ctrdk/sv_nand"
+
+enum { CTRDK_SV_ROUTE_NONE = 0, CTRDK_SV_ROUTE_SD = 1, CTRDK_SV_ROUTE_NAND = 2 };
+enum {
+    CTRDK_SV_BLOCK_NONE = 0,
+    CTRDK_SV_BLOCK_KILL = 1,      /* CTRDK_SV_KILL exists */
+    CTRDK_SV_BLOCK_PENDING = 2,   /* the last start never returned */
+    CTRDK_SV_BLOCK_PREFLIGHT = 3, /* the last preflight (or start) failed: CTRDK_SV_FAILED */
+};
+/* Results of the client calls besides libctru's. */
+#define CTRDK_SV_ERR_BLOCKED (-20)     /* a block above is set: nothing was started */
+#define CTRDK_SV_ERR_LUMA_OPTION (-21) /* SD route without Luma3DS's external-modules option */
+#define CTRDK_SV_ERR_PREFLIGHT (-22)   /* the module would not load (why: CTRDK_SV_FAILED) */
+
 typedef struct {
-    bool installed;          /* AM lists the title on NAND */
+    bool installed;          /* a route has a module to start (route != NONE) */
     bool running;            /* a process with the title ID runs */
     bool running_known;      /* false: the process list could not be read (not Luma3DS, or an emulator) */
-    uint16_t version;        /* installed title version (0 if not installed) */
+    uint16_t version;        /* installed NAND title version (0 if none) */
+    int route;               /* CTRDK_SV_ROUTE_* the next start uses */
+    int blocked;             /* CTRDK_SV_BLOCK_* */
+    bool nand_installed;     /* AM lists the title on NAND */
+    bool sd_cxi;             /* CTRDK_SV_SD_CXI exists */
+    bool luma_ext_modules;   /* Luma3DS's "external FIRMs and modules" option is on (and Luma runs from SD) */
+    char why[120];           /* the block's text (CTRDK_SV_FAILED's first line), "" when none */
 } CtrdkSvStatus;
+
+/* Removes CTRDK_SV_PENDING and CTRDK_SV_FAILED (not CTRDK_SV_KILL): the next ensure() tries again. */
+void ctrdk_supervisor_clear_block(void);
 
 typedef struct {
     int32_t result;          /* 0, or the failing call's Result */
@@ -80,20 +169,25 @@ typedef struct {
 /* Where it stands. Never blocks for long (AM and the process list only). */
 int32_t ctrdk_supervisor_status(CtrdkSvStatus* out);
 
-/* Installs the supervisor CIA at cia_path (sdmc:/... or romfs:/...) to NAND through AM, writes
- * CTRDK_SV_CONFIG with game_title_id and port (0 = CTRDK_SV_PORT), and starts it through PM. An
- * older running supervisor is ended first (PM, 3 s), so this is also the update path. The CIA
- * must carry CTRDK_SV_TITLE_ID; anything else is refused. Needs am:net and pm:app. */
+/* Installs the supervisor CIA at cia_path (sdmc:/... or romfs:/...), writes CTRDK_SV_CONFIG with
+ * game_title_id and port (0 = CTRDK_SV_PORT), clears the boot-safety block, and starts it (guarded,
+ * see above). Route SD (default): the CIA's NCCH content is written to CTRDK_SV_SD_CXI; refused
+ * with CTRDK_SV_ERR_LUMA_OPTION (stage "luma-option") when Luma3DS's external-modules option is off.
+ * Route NAND (CTRDK_SV_ALLOW_NAND exists): AM installs the CIA to NAND. An older running supervisor
+ * is ended first (PM, 3 s), so this is also the update path. The CIA must carry CTRDK_SV_TITLE_ID;
+ * anything else is refused. Needs pm:app (and am:net for NAND). */
 int32_t ctrdk_supervisor_install(const char* cia_path, uint64_t game_title_id, uint16_t port, CtrdkSvResult* out);
 
-/* Ends the supervisor (PM, 3 s) and deletes its title from NAND. Removes CTRDK_SV_CONFIG. */
+/* Ends the supervisor (PM, 3 s), deletes CTRDK_SV_SD_CXI and its NAND title (whichever exist), and
+ * removes CTRDK_SV_CONFIG and the boot-safety block files. */
 int32_t ctrdk_supervisor_uninstall(CtrdkSvResult* out);
 
 /* Starts the supervisor when it is installed and not running; does nothing otherwise. For the
  * app's start-up, before anything that can hang (GPU, audio, disc). Cheap when it already runs
  * (PM returns at once for a running title). When it is installed, it also writes this app's title
  * ID (game=) and working directory (dir=) to CTRDK_SV_CONFIG if they changed, so the supervisor
- * watches the app that started it. Returns 0 or the PM result. */
+ * watches the app that started it. Every start is guarded (boot safety above). Returns 0, the PM
+ * result, or CTRDK_SV_ERR_BLOCKED / CTRDK_SV_ERR_PREFLIGHT. */
 int32_t ctrdk_supervisor_ensure(void);
 
 /* Once per frame (or less often) from the app's frame loop. It only stores frame and flags

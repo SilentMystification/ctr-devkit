@@ -2,6 +2,9 @@
  *
  * Command 1 (IPC header 0x00010080): word 1 the app's frame value, word 2 its flags
  * (CTRDK_SV_HB_*). Reply 0x00010080: word 1 result 0, word 2 the watchdog's limit in seconds (0 = off).
+ * Command 2 (0x00020002: the caller's process ID by IPC_Desc_CurProcessId): a thread snapshot of the
+ * caller (dbg.c, saved under sdmc:/3ds/ctrdk/snap/). Reply 0x0002xx00: result, the snap file number,
+ * the thread count, then (tid, pc, lr, sp) for up to SNAP_BRIEF threads. Off with debug=0.
  * Anything else: 0x00000040 with 0xD900182F (invalid command).
  *
  * The thread does nothing but copy two words and reply, so a client never waits on it for more
@@ -10,6 +13,7 @@
  * SPDX-License-Identifier: MIT
  * Copyright (c) the ctr-devkit authors
  */
+#include <stdlib.h>
 #include <string.h>
 
 #include <3ds.h>
@@ -18,7 +22,7 @@
 #include "sv_internal.h"
 
 #define MAX_SESSIONS 3
-#define HB_STACK 0x1000
+#define HB_STACK 0x2000 /* command 2 runs a snapshot (stdio) on this thread */
 #define ERR_SESSION_CLOSED ((Result)0xC920181A)
 #define ERR_INVALID_COMMAND ((Result)0xD900182F)
 
@@ -30,8 +34,40 @@ static SvBeat s_beat;
 static volatile uint32_t s_watch_s;
 static volatile uint32_t s_sessions;
 
+#define SNAP_BRIEF 14 /* 4 + 4 * 14 = 60 words: within the 64-word command buffer */
+static volatile bool s_debug = true;
+void sv_hb_set_debug(bool on) { s_debug = on; }
+
+static void snapshot_caller(u32* c) {
+    u32 pid = c[2];
+    static SvDbgThread brief[SNAP_BRIEF];
+    int n = 0;
+    char path[64];
+    Result r = s_debug ? sv_dbg_snapshot(pid, "app", 512, true, NULL, NULL, brief, &n, SNAP_BRIEF, path, sizeof(path))
+                       : (Result)0xD8E007F1; /* the debugger is off */
+    u32 index = 0;
+    const char* us = strrchr(path, '_');
+    if (us != NULL) {
+        index = (u32)strtoul(us + 1, NULL, 10);
+    }
+    c[0] = IPC_MakeHeader(2, 3 + 4 * (u32)n, 0);
+    c[1] = (u32)r;
+    c[2] = index;
+    c[3] = (u32)n;
+    for (int i = 0; i < n; i++) {
+        c[4 + 4 * i] = brief[i].tid;
+        c[5 + 4 * i] = brief[i].pc;
+        c[6 + 4 * i] = brief[i].lr;
+        c[7 + 4 * i] = brief[i].sp;
+    }
+}
+
 static void handle_command(void) {
     u32* c = getThreadCommandBuffer();
+    if (c[0] == IPC_MakeHeader(2, 0, 2) && c[1] == IPC_Desc_CurProcessId()) {
+        snapshot_caller(c);
+        return;
+    }
     if (c[0] == IPC_MakeHeader(1, 2, 0)) {
         LightLock_Lock(&s_lock);
         s_beat.frame = c[1];

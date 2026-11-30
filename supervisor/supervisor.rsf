@@ -99,7 +99,22 @@ AccessControlInfo:
     # The heartbeat service ctrdk:sv (phase 2).
     AcceptSession: 74
     ReplyAndReceive: 79
+    # The debugger (dbg.c). Luma3DS dispatches SVCs without this mask (F6); listed for clarity.
+    InvalidateProcessDataCache: 82
+    FlushProcessDataCache: 84
+    DebugActiveProcess: 96
+    BreakDebugProcess: 97
+    TerminateDebugProcess: 98
+    GetProcessDebugEvent: 99
+    ContinueDebugEvent: 100
     GetProcessList: 101
+    GetThreadList: 102
+    GetDebugThreadContext: 103
+    SetDebugThreadContext: 104
+    QueryDebugProcessMemory: 105
+    ReadProcessMemory: 106
+    WriteProcessMemory: 107
+    GetDebugThreadParam: 109
     # terminate: the kernel ends the game when PM did not.
     TerminateProcess: 118
 
@@ -115,6 +130,8 @@ AccessControlInfo:
     - gsp::Gpu
     - APT:A
     - ndm:u
+    - pm:dbg
+    - hid:USER
 
   FileSystemAccess:
     - DirectSdmc
