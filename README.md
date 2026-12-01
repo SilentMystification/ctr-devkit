@@ -113,11 +113,15 @@ devupdate.py bootstrap --cia build/app.cia --switches "..."   # first install, n
 
 ### Files and the test-run queue
 
+Wire format of `files get`: the argument is `get PATH [OFFSET [LENGTH]]`. Without OFFSET the reply is `file SIZE CRC`, the bytes, `done` (as before). With OFFSET it is `file N CRC TOTAL`: N bytes from OFFSET (at most LENGTH; none at or past the end), the CRC of those N bytes and TOTAL, the file size now. The PC continues at OFFSET+N. If TOTAL is smaller than its offset, the file was recreated and the PC starts again at 0. On the read-only root (`@/`) the console does one seek and one read of the range; in the app's own folder it reads the whole file through the store and cuts the range (the store has no range read). A console without range support answers `error 20 bad path`, and `devupdate.py` then falls back to a whole get.
+
 Two more commands, for running a series of tests on the console with nobody there (no live scripting; everything is sent first). Both work in one folder the app chooses with `files_dir` (a path relative to its working directory, e.g. `queue` for `sdmc:/3ds/<app>/queue/`); the PC cannot reach anything outside it.
 
 ```sh
 devupdate.py files put walk.tpad other.bin [--dest sub]   # upload, CRC32 checked; stored as <files_dir>/[sub/]name
 devupdate.py files ls [dir] | get remote [-o local] | rm path...
+devupdate.py files get remote -o local --append           # a growing file (a log): only the bytes after the end of local
+devupdate.py files get remote -o part --offset N [--length M]   # the bytes from N (at most M); prints the file size too
 devupdate.py queue add manifest.json [more files...]      # uploads the padfiles it names, then adds the entries
 devupdate.py queue list | clear | start | status
 devupdate.py queue pull build/walk                        # results.txt and everything the entries collected

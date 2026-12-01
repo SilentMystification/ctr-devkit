@@ -779,6 +779,75 @@ def files_get(args, remote):
     return got["data"]
 
 
+def files_get_range(args, remote, offset, length=None):
+    """(bytes from offset, the file's size now): `files get PATH OFFSET [LENGTH]`. Past the end there are no bytes.
+    A console without range support (or FTP) sends the whole file and the range is cut here. Raises RuntimeError."""
+    if not use_ftp(args):
+        got = {}
+
+        def on_line(line, s, buf):
+            p = line.split()
+            if len(p) == 4 and p[0] == "file" and p[1].isdigit() and p[3].isdigit():
+                n = int(p[1])
+                while len(buf) < n + 1:
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                got["data"], got["crc"], got["total"] = buf[:n], int(p[2], 16), int(p[3])
+                return buf[n:]
+            return None
+
+        text = f"get {remote} {int(offset)}" + (f" {int(length)}" if length is not None else "")
+        last, _ = request(args, "files", text, on_line=on_line)
+        if last == "done" and "data" in got:
+            if zlib.crc32(got["data"]) & 0xFFFFFFFF != got["crc"]:
+                raise RuntimeError("crc mismatch on download")
+            return got["data"], got["total"]
+        if not last.startswith("error 20") and not last.startswith("error 3 "):
+            raise RuntimeError(last)
+        # an older console: it took the range for part of the path
+    whole = files_get(args, remote)
+    end = len(whole) if length is None else offset + length
+    return whole[offset:end], len(whole)
+
+
+class LogTail:
+    """A growing remote file followed by offset: keeps the bytes fetched so far in .data and asks the console only
+    for what comes after them. Only whole lines are kept (the last line without a newline waits for the next poll)
+    unless partial=True. If the file got smaller than the offset, it was recreated: start again at 0."""
+
+    def __init__(self, remote="@/latest.log", data=b""):
+        self.remote, self.data, self.reset, self.total = remote, data, False, 0
+
+    def poll(self, args, partial=False):
+        """Fetch the new bytes; returns them (b"" if none). self.reset says the whole copy was replaced."""
+        self.reset = False
+        new, self.total = files_get_range(args, self.remote, len(self.data))
+        if self.total < len(self.data):
+            self.reset, self.data = True, b""
+            new, self.total = files_get_range(args, self.remote, 0)
+        if new and not partial:
+            new = new[:new.rfind(b"\n") + 1]
+        self.data += new
+        return new
+
+
+def follow_file(args, remote, local, partial=False):
+    """files get REMOTE -o LOCAL --append: the local copy continues where it ends (its size is the offset).
+    Returns (new bytes, whole copy was replaced)."""
+    local = Path(local)
+    tail = LogTail(remote, local.read_bytes() if local.is_file() else b"")
+    new = tail.poll(args, partial)
+    local.parent.mkdir(parents=True, exist_ok=True)
+    if tail.reset:
+        local.write_bytes(tail.data)
+    elif new or not local.exists():
+        with open(local, "ab") as f:
+            f.write(new)
+    return new, tail.reset
+
+
 def files_ls(args, remote=""):
     """[(is_dir, size, name)] or raises RuntimeError."""
     if use_ftp(args):
@@ -812,12 +881,22 @@ def cmd_files(args):
     if act == "get":
         if not args.paths:
             raise SystemExit("devupdate: files get <remote> [-o file]")
+        out = Path(args.out or Path(args.paths[0]).name)
         try:
+            if args.append:  # only the bytes after the end of the local copy
+                new, reset = follow_file(args, args.paths[0], out, partial=args.partial)
+                print(f"devupdate: {args.paths[0]} -> {out} (+{len(new)} bytes{', file was recreated' if reset else ''})")
+                return 0
+            if args.offset is not None:
+                data, total = files_get_range(args, args.paths[0], args.offset, args.length)
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(data)
+                print(f"devupdate: {args.paths[0]} -> {out} ({len(data)} bytes from {args.offset}, file size {total})")
+                return 0
             data = files_get(args, args.paths[0])
         except RuntimeError as e:
             print(f"devupdate: {e}")
             return 1
-        out = Path(args.out or Path(args.paths[0]).name)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(data)
         print(f"devupdate: {args.paths[0]} -> {out} ({len(data)} bytes)")
@@ -849,6 +928,10 @@ def cmd_log(args):
     """The game's latest.log (or previous.log, the last run's with --prev): the last 200 lines, or the whole file with -o."""
     remote = "@/crash.txt" if args.crash else "@/previous.log" if args.prev else "@/latest.log"
     try:
+        if args.append and args.out:  # only what the console added since the local copy ended
+            new, reset = follow_file(args, remote, args.out, partial=args.partial)
+            print(f"devupdate: {remote} -> {args.out} (+{len(new)} bytes{', file was recreated' if reset else ''})")
+            return 0
         data = files_get(args, remote)
     except RuntimeError as e:
         print(f"devupdate: {remote}: {e}")
@@ -1562,14 +1645,18 @@ def loop_wait_start(args, e, log):
     return ("started" if ok else "no start"), st
 
 
-def loop_fetch_log(args):
-    """latest.log through the supervisor, else devupdate; b"" if neither answers."""
+def loop_fetch_log(args, tail=None):
+    """latest.log through the supervisor, else devupdate; b"" if neither answers. With a LogTail only the bytes
+    after the ones it holds are fetched, and the whole copy is returned."""
     for a in (sv_args(args, 20), args):
         try:
-            return files_get(a, "@/latest.log")
+            if tail is None:
+                return files_get(a, "@/latest.log")
+            tail.poll(a)
+            return tail.data
         except (RuntimeError, OSError):
             continue
-    return b""
+    return tail.data if tail is not None else b""
 
 
 def loop_run(args, e, log):
@@ -1578,6 +1665,7 @@ def loop_run(args, e, log):
     end = time.monotonic() + e["timeout_s"]
     next_log = 0.0
     misses = 0
+    tail = LogTail()  # each poll fetches only the new bytes of latest.log
     while time.monotonic() < end:
         st = sv_status(args)
         if st is None:
@@ -1596,7 +1684,7 @@ def loop_run(args, e, log):
                 return "crash", "recovery flag (crash screen)"
         if pat is not None and time.monotonic() >= next_log:
             next_log = time.monotonic() + e["log_poll_s"]
-            text = loop_fetch_log(args).decode(errors="replace")
+            text = loop_fetch_log(args, tail).decode(errors="replace")
             m = pat.search(text)
             if m:
                 return "until", m.group(0)[:120]
@@ -2305,10 +2393,16 @@ def main():
     p.add_argument("paths", nargs="*")
     p.add_argument("--dest", default="", help="put: a folder under the files folder")
     p.add_argument("-o", "--out", help="get: the local file")
-    p = sub.add_parser("log", help="the game's latest.log (read-only folder): the last 200 lines")
+    p.add_argument("--offset", type=int, help="get: only the bytes from this offset (prints the file size too)")
+    p.add_argument("--length", type=int, help="get --offset: at most this many bytes")
+    p.add_argument("--append", action="store_true", help="get: add only the new bytes to the local file (-o), starting at its size")
+    p.add_argument("--partial", action="store_true", help="get --append: also keep a last line without a newline")
+    p = sub.add_parser("log",help="the game's latest.log (read-only folder): the last 200 lines")
     p.add_argument("--prev", action="store_true", help="previous.log, the last run's log")
     p.add_argument("--crash", action="store_true", help="crash.txt, the crash handler's report (the same folder)")
     p.add_argument("-o", "--out", help="write the whole file here instead of printing the tail")
+    p.add_argument("--append", action="store_true", help="with -o: fetch only what is new since the end of that local file")
+    p.add_argument("--partial", action="store_true", help="with --append: also keep a last line without a newline")
     p = sub.add_parser("queue", help="a list of test runs the console works through unattended")
     p.add_argument("action", choices=["add", "list", "clear", "start", "status", "pull"])
     p.add_argument("--no-report", action="store_true", help="start: do not save the crash report first (when the console is in recovery)")

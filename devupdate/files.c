@@ -288,35 +288,116 @@ static void do_put(int fd, const char* rel, uint32_t size, uint32_t crc) {
     du_send_line(fd, "done");
 }
 
-static void do_get(int fd, const char* rel, bool ro) {
+/* One seek and one read of [off, off+len) from a file in the read-only root (stdio). *total gets the file size.
+ * Returns the bytes (free it) or NULL if the file cannot be opened. */
+static uint8_t* std_read_range(const char* path, uint64_t off, uint64_t len, size_t* n, uint64_t* total) {
+    FILE* f = fopen(path, "rb");
+    if (f == NULL) {
+        return NULL;
+    }
+    uint64_t size = 0;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        long e = ftell(f);
+        size = e > 0 ? (uint64_t)e : 0;
+    }
+    uint64_t want = off >= size ? 0 : size - off;
+    if (want > len) {
+        want = len;
+    }
+    uint8_t* buf = malloc((size_t)want + 1);
+    size_t got = 0;
+    if (buf != NULL && want > 0 && fseek(f, (long)off, SEEK_SET) == 0) {
+        got = fread(buf, 1, (size_t)want, f);
+    }
+    fclose(f);
+    if (buf != NULL) {
+        *n = got;
+        *total = size;
+    }
+    return buf;
+}
+
+/* "get PATH [OFFSET [LENGTH]]". Without OFFSET the whole file is sent: "file SIZE CRC". With OFFSET the reply is
+ * "file N CRC TOTAL": N bytes from OFFSET (at most LENGTH; none if OFFSET is at or past the end), CRC of those N
+ * bytes, TOTAL the file size now. The PC continues at OFFSET+N, and starts again at 0 if TOTAL < its offset. */
+static void do_get(int fd, const char* arg, bool ro) {
     char path[PATH_MAX_LEN];
+    char name[PATH_MAX_LEN];
+    uint64_t off = 0, len = DU_MAX_FILE;
+    bool ranged = false;
+    size_t nl = strcspn(arg, " ");
+    if (nl >= sizeof(name)) {
+        du_send_line(fd, "error 20 bad path");
+        return;
+    }
+    memcpy(name, arg, nl);
+    name[nl] = '\0';
+    if (arg[nl] == ' ') {
+        char* end = NULL;
+        unsigned long long o = strtoull(arg + nl + 1, &end, 10);
+        if (end == arg + nl + 1 || (*end != '\0' && *end != ' ')) {
+            du_send_line(fd, "error 3 bad files get range");
+            return;
+        }
+        off = o;
+        ranged = true;
+        if (*end == ' ') {
+            char* end2 = NULL;
+            unsigned long long l = strtoull(end + 1, &end2, 10);
+            if (end2 == end + 1 || *end2 != '\0') {
+                du_send_line(fd, "error 3 bad files get range");
+                return;
+            }
+            len = l < DU_MAX_FILE ? l : DU_MAX_FILE;
+        }
+    }
+    const char* rel = name;
     bool ok = ro ? du_files_ro_path(path, sizeof(path), rel) : du_files_path(path, sizeof(path), rel);
     if (!ok || rel[0] == '\0') {
         du_send_line(fd, "error 20 bad path");
         return;
     }
     size_t n = 0;
+    uint64_t total = 0;
     uint8_t* data;
-    if (ro) {
-        data = std_read(path, &n, NULL); /* the read-only root: stdio, on this thread */
+    uint8_t* base;
+    if (ro && ranged) {
+        data = base = std_read_range(path, off, len, &n, &total); /* one seek, one read */
+    } else if (ro) {
+        data = base = std_read(path, &n, NULL); /* the read-only root: stdio, on this thread */
     } else {
         du_store_flush();
-        data = du_store_read(path, &n);
+        data = base = du_store_read(path, &n); /* the app's store has no range read: whole file */
     }
     if (data == NULL) {
         du_send_line(fd, "error 21 no such file %s", rel);
         return;
     }
+    if (!(ro && ranged)) {
+        total = n;
+        if (ranged) { /* cut the range out of what the store returned */
+            uint64_t from = off < n ? off : n;
+            data += from;
+            n -= (size_t)from;
+            if (n > len) {
+                n = (size_t)len;
+            }
+        }
+    }
     if (n > DU_MAX_FILE) {
-        free(data);
+        free(base);
         du_send_line(fd, "error 12 file larger than %u bytes", (unsigned)DU_MAX_FILE);
         return;
     }
     uint32_t c = ~du_crc_update(0xFFFFFFFFu, data, (uint32_t)n);
-    du_send_line(fd, "file %lu %08lx", (unsigned long)n, (unsigned long)c);
+    if (ranged) {
+        du_send_line(fd, "file %lu %08lx %lu", (unsigned long)n, (unsigned long)c, (unsigned long)total);
+    } else {
+        du_send_line(fd, "file %lu %08lx", (unsigned long)n, (unsigned long)c);
+    }
     du_send_all(fd, (const char*)data, n);
     du_send_line(fd, "%s", "");
-    free(data);
+    free(base);
     du_send_line(fd, "done");
 }
 
