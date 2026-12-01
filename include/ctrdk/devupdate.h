@@ -213,6 +213,14 @@ typedef struct {
      * put, rm and queue refuse it (error 20). Read with stdio on the server
      * thread. NULL = none. */
     const char* files_ro_dir;
+    /* A virtual file inside files_ro_dir (optional): the app serves "files get @/<rel>" from memory, e.g. its log
+     * ring when the log is not on the card. Called on the server thread for every read-only get with the path
+     * relative to files_ro_dir, before the folder is touched. Return (size_t)-1 when rel is not served now: the real
+     * file is read as usual. Otherwise copy up to cap bytes of the virtual file, starting at byte offset off, into
+     * out; return the count and set *total to the virtual file's size now (a stream that only grows may keep its
+     * own count; bytes before the oldest it still holds are the app's to fill, e.g. with a "lost" note of the same
+     * length, so the offsets the PC keeps stay valid). Must not block. */
+    size_t (*virtual_read)(const char* rel, uint64_t off, void* out, size_t cap, uint64_t* total, void* user);
     const DevUpdateStore* store;     /* NULL = stdio */
     const char* queue_padfile_key;   /* switch word that gets an entry's padfile; NULL = "padfile" */
     /* The "set" command: the PC sent the text "key=value" (the arguments are split at the first '='; value may be

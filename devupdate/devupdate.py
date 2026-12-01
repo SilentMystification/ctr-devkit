@@ -833,6 +833,105 @@ class LogTail:
         return new
 
 
+class LogFeed(LogTail):
+    """LogTail that takes the new lines from the app's live log socket when it has one (no polling: the console pushes
+    the lines) and reads the gaps with range reads. The socket's first line is "@@ livelog offset N" (the byte offset of
+    the replay that follows; the stream and the file have the same bytes at the same offsets), so the stream joins the
+    bytes already held: bytes behind the copy are skipped, a hole is filled by a range read. Any socket failure, or a
+    game without the hello line, falls back to range reads only. live_port 0: range reads only (LogTail)."""
+    RETRY_S = 10.0
+
+    def __init__(self, remote="@/latest.log", data=b"", live_port=0):
+        super().__init__(remote, data)
+        self.live_port, self.sock = live_port, None
+        self.rbuf = b""        # socket bytes not parsed yet (the hello line)
+        self.pend, self.pend_off = b"", 0  # stream bytes from absolute offset pend_off, not in .data yet
+        self.have_hello, self.next_try, self.live_ok = False, 0.0, live_port > 0
+
+    def close(self):
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        self.sock, self.rbuf, self.pend, self.have_hello = None, b"", b"", False
+
+    def restart(self):
+        """Drop the copy (a new run starts): the next poll fetches from 0. The socket stays."""
+        self.data, self.pend, self.reset, self.total = b"", b"", False, 0
+        self.pend_off = 0
+
+    def _connect(self, args):
+        if not self.live_ok or time.monotonic() < self.next_try:
+            return
+        self.next_try = time.monotonic() + self.RETRY_S
+        try:
+            self.sock = socket.create_connection((args.ip, self.live_port), timeout=1.5)
+            self.sock.setblocking(False)
+            self.rbuf, self.have_hello = b"", False
+        except OSError:
+            self.sock = None
+
+    def _recv(self):
+        """Everything the socket has now; False when it closed or failed."""
+        got = b""
+        while True:
+            try:
+                chunk = self.sock.recv(65536)
+            except BlockingIOError:
+                break
+            except OSError:
+                self.close()
+                return got, False
+            if not chunk:
+                self.close()
+                return got, False
+            got += chunk
+        return got, True
+
+    def poll(self, args, partial=False):
+        if not self.live_port:
+            return super().poll(args, partial)
+        new = b""
+        if self.sock is None:
+            self._connect(args)
+            if self.sock is None:
+                return super().poll(args, partial)
+            new = super().poll(args, partial)  # sync first: a reset (new run) and the bytes before the replay
+        got, alive = self._recv()
+        if got:
+            self.rbuf += got
+        if not self.have_hello and self.rbuf:
+            line, nl, rest = self.rbuf.partition(b"\n")
+            if nl:
+                m = re.match(rb"@@ livelog offset (\d+)$", line)
+                if m is None:
+                    self.live_ok = False  # an older game: no offsets, range reads only
+                    self.close()
+                    return new + super().poll(args, partial)
+                self.have_hello, self.pend_off, self.pend, self.rbuf = True, int(m.group(1)), rest, b""
+        elif self.have_hello and got:
+            self.pend += got
+            self.rbuf = b""
+        if self.have_hello and self.pend:
+            if self.pend_off > len(self.data):  # a hole between the copy and the stream: range read fills it
+                new += super().poll(args, partial)
+            skip = len(self.data) - self.pend_off
+            if skip > 0:
+                self.pend, self.pend_off = self.pend[skip:], self.pend_off + min(skip, len(self.pend))
+            if self.pend and self.pend_off == len(self.data):
+                chunk = self.pend if partial else self.pend[:self.pend.rfind(b"\n") + 1]
+                self.data += chunk
+                self.pend, self.pend_off = self.pend[len(chunk):], self.pend_off + len(chunk)
+                new += chunk
+        if not alive:
+            try:
+                new += super().poll(args, partial)  # the last lines before the close
+            except (RuntimeError, OSError):
+                pass  # the game is gone: what the socket gave is all there is
+        return new
+
+
 def follow_file(args, remote, local, partial=False):
     """files get REMOTE -o LOCAL --append: the local copy continues where it ends (its size is the offset).
     Returns (new bytes, whole copy was replaced)."""
@@ -926,7 +1025,8 @@ def cmd_files(args):
 
 def cmd_log(args):
     """The game's latest.log (or previous.log, the last run's with --prev): the last 200 lines, or the whole file with -o."""
-    remote = "@/crash.txt" if args.crash else "@/previous.log" if args.prev else "@/latest.log"
+    remote = ("@/crash.txt" if args.crash else "@/crashlog.txt" if args.crashlog else "@/previous.log" if args.prev
+              else "@/latest.log")
     try:
         if args.append and args.out:  # only what the console added since the local copy ended
             new, reset = follow_file(args, remote, args.out, partial=args.partial)
@@ -1646,8 +1746,8 @@ def loop_wait_start(args, e, log):
 
 
 def loop_fetch_log(args, tail=None):
-    """latest.log through the supervisor, else devupdate; b"" if neither answers. With a LogTail only the bytes
-    after the ones it holds are fetched, and the whole copy is returned."""
+    """latest.log through the supervisor, else devupdate; b"" if neither answers. With a LogTail (or LogFeed) only
+    the bytes after the ones it holds are fetched, and the whole copy is returned."""
     for a in (sv_args(args, 20), args):
         try:
             if tail is None:
@@ -1665,7 +1765,7 @@ def loop_run(args, e, log):
     end = time.monotonic() + e["timeout_s"]
     next_log = 0.0
     misses = 0
-    tail = LogTail()  # each poll fetches only the new bytes of latest.log
+    tail = LogFeed(live_port=getattr(args, "live_port", 0))  # the live socket pushes the lines, range reads fill gaps
     while time.monotonic() < end:
         st = sv_status(args)
         if st is None:
@@ -1696,12 +1796,16 @@ def loop_collect(args, e, outdir, log):
     """Step 5: latest.log, crash.txt, gpuhang/* and the entry's collect paths, supervisor first."""
     outdir.mkdir(parents=True, exist_ok=True)
     got = []
-    wanted = ["latest.log", "crash.txt"] + list(e.get("collect") or [])
+    wanted = ["latest.log", "crash.txt", "crashlog.txt"] + list(e.get("collect") or [])
     srcs = [sv_args(args, 30), args]
+    crashed = False
     for remote in wanted:
+        if remote == "crashlog.txt" and not crashed:
+            continue  # the file stays on the card: only a run that logged a crash wants it
         for a in srcs:
             try:
                 data = files_get(a, f"@/{remote}")
+                crashed = crashed or (remote == "latest.log" and b"[CRASH]" in data)
             except (RuntimeError, OSError):
                 continue
             dest = outdir / remote
@@ -2359,6 +2463,8 @@ def main():
     ap.add_argument("--ftp-dir", default="/3ds/ttyd/queue", help="the files folder on the card (what the dev server's files uses)")
     ap.add_argument("--ftp-game-dir", default="/3ds/ttyd", help="what the '@/' prefix means over FTP")
     ap.add_argument("--timeout", type=float, default=30.0, help="seconds without an answer before giving up")
+    ap.add_argument("--live-port", type=int, default=int(os.environ.get("DEVUPDATE_LIVE_PORT", "0") or 0),
+                    help="the app's live log TCP port (0 = none): loop follows the log from the socket, range reads fill gaps")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("ping", help="title ID, version, free space")
     p = sub.add_parser("push", help="install a CIA and relaunch")
@@ -2400,6 +2506,7 @@ def main():
     p = sub.add_parser("log",help="the game's latest.log (read-only folder): the last 200 lines")
     p.add_argument("--prev", action="store_true", help="previous.log, the last run's log")
     p.add_argument("--crash", action="store_true", help="crash.txt, the crash handler's report (the same folder)")
+    p.add_argument("--crashlog", action="store_true", help="crashlog.txt: the last log lines before a crash (written when latest.log is off the card)")
     p.add_argument("-o", "--out", help="write the whole file here instead of printing the tail")
     p.add_argument("--append", action="store_true", help="with -o: fetch only what is new since the end of that local file")
     p.add_argument("--partial", action="store_true", help="with --append: also keep a last line without a newline")

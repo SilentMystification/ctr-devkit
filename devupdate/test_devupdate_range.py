@@ -9,6 +9,7 @@ import socketserver
 import struct
 import tempfile
 import threading
+import time
 import unittest
 import zlib
 from pathlib import Path
@@ -124,6 +125,78 @@ class RangeTests(unittest.TestCase):
         self.log(b"whole\n")
         self.assertEqual(du.files_get(self.args, "@/latest.log"), b"whole\n")
         self.assertEqual(self.srv.requests[-1], "get @/latest.log")
+
+
+class LiveFeedTests(RangeTests):
+    """LogFeed: the live log socket pushes lines (first line "@@ livelog offset N"), range reads fill what it misses."""
+
+    def setUp(self):
+        super().setUp()
+        self.conns = []
+        outer = self
+
+        class H(socketserver.BaseRequestHandler):
+            def handle(self):
+                outer.conns.append(self.request)
+                outer.ready.set()
+                outer.closed.wait(10)
+
+        self.live = socketserver.ThreadingTCPServer(("127.0.0.1", 0), H)
+        self.live.daemon_threads = True
+        self.ready, self.closed = threading.Event(), threading.Event()
+        threading.Thread(target=self.live.serve_forever, daemon=True).start()
+        self.addCleanup(self.live.server_close)
+        self.addCleanup(self.live.shutdown)
+        self.addCleanup(self.closed.set)
+        self.port = self.live.server_address[1]
+
+    def push(self, data):
+        self.conns[-1].sendall(data)
+        time.sleep(0.05)
+
+    def test_stream_joins_the_copy(self):
+        self.log(b"a\nb\n")
+        f = du.LogFeed(live_port=self.port)
+        self.addCleanup(f.close)
+        f.poll(self.args)  # connects, syncs by range read
+        self.assertEqual(f.data, b"a\nb\n")
+        self.assertTrue(self.ready.wait(2))
+        self.push(b"@@ livelog offset 2\nb\nc\nd")  # replay overlaps the copy, then new lines (last one partial)
+        n = len(self.srv.requests)
+        self.assertEqual(f.poll(self.args), b"c\n")
+        self.assertEqual(f.data, b"a\nb\nc\n")
+        self.assertEqual(len(self.srv.requests), n)  # no range read while the socket is up
+        self.push(b"\ne\n")
+        self.assertEqual(f.poll(self.args), b"d\ne\n")
+        self.assertEqual(f.data, b"a\nb\nc\nd\ne\n")
+
+    def test_hole_is_read_over_devupdate(self):
+        self.log(b"1\n2\n3\n4\n")
+        f = du.LogFeed(live_port=self.port)
+        self.addCleanup(f.close)
+        f.data = b"1\n"  # the copy is behind where the stream starts
+        f.poll(self.args)
+        self.assertEqual(f.data, b"1\n2\n3\n4\n")
+
+    def test_old_game_without_hello_falls_back(self):
+        self.log(b"x\n")
+        f = du.LogFeed(live_port=self.port)
+        self.addCleanup(f.close)
+        f.poll(self.args)
+        self.assertTrue(self.ready.wait(2))
+        self.push(b"#1 no hello line\n")
+        self.log(b"x\ny\n")
+        f.poll(self.args)
+        self.assertEqual(f.data, b"x\ny\n")
+        self.assertFalse(f.live_ok)
+
+    def test_no_socket_means_range_reads(self):
+        self.log(b"p\nq\n")
+        f = du.LogFeed(live_port=1)  # nothing listens
+        f.poll(self.args)
+        self.assertEqual(f.data, b"p\nq\n")
+        self.log(b"p\nq\nr\n")
+        self.assertEqual(f.poll(self.args), b"r\n")
 
 
 if __name__ == "__main__":

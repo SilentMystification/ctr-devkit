@@ -16,6 +16,7 @@
  * (put and rm answer "error 20 read-only"). A leading "@luma/" (or "@luma")
  * selects Luma3DS's exception dump folder sdmc:/luma/dumps, read-only too
  * (arm11/ and arm9/ crash_dump_*.dmp: `devupdate.py luma-dumps`).
+ * The app may serve a read-only path from memory instead (DevUpdateConfig.virtual_read, e.g. a log that is not on the card).
  */
 #include <dirent.h>
 #include <errno.h>
@@ -29,6 +30,7 @@
 
 #define PATH_MAX_LEN 160
 #define LS_MAX 1000
+#define VIRT_MAX (512u << 10) /* the most one virtual_read call returns */
 
 static bool s_direct;
 
@@ -352,6 +354,29 @@ static void do_get(int fd, const char* arg, bool ro) {
         }
     }
     const char* rel = name;
+    if (ro && !s_ro_luma && du_cfg()->virtual_read != NULL && rel[0] != '\0' && du_rel_ok(rel)) {
+        /* An app-served file (DevUpdateConfig.virtual_read): one read of the range from memory. */
+        size_t cap = len < VIRT_MAX ? (size_t)len : VIRT_MAX;
+        uint8_t* vb = malloc(cap + 1);
+        if (vb != NULL) {
+            uint64_t vtotal = 0;
+            size_t vn = du_cfg()->virtual_read(rel, off, vb, cap, &vtotal, du_cfg()->user);
+            if (vn != (size_t)-1) {
+                uint32_t vc = ~du_crc_update(0xFFFFFFFFu, vb, (uint32_t)vn);
+                if (ranged) {
+                    du_send_line(fd, "file %lu %08lx %lu", (unsigned long)vn, (unsigned long)vc, (unsigned long)vtotal);
+                } else {
+                    du_send_line(fd, "file %lu %08lx", (unsigned long)vn, (unsigned long)vc);
+                }
+                du_send_all(fd, (const char*)vb, vn);
+                du_send_line(fd, "%s", "");
+                free(vb);
+                du_send_line(fd, "done");
+                return;
+            }
+            free(vb);
+        }
+    }
     bool ok = ro ? du_files_ro_path(path, sizeof(path), rel) : du_files_path(path, sizeof(path), rel);
     if (!ok || rel[0] == '\0') {
         du_send_line(fd, "error 20 bad path");

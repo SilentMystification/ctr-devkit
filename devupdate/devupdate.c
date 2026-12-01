@@ -823,6 +823,19 @@ fail_cleanup:
 }
 
 static void send_file_tail(int fd, const char* path) {
+    if (path != NULL && s_cfg.virtual_read != NULL) {
+        /* The app serves the log from memory (DevUpdateConfig.virtual_read): the last LOG_TAIL bytes of it. */
+        uint64_t total = 0;
+        if (s_cfg.virtual_read(path, 0, s_buf, 0, &total, s_cfg.user) != (size_t)-1) {
+            uint64_t from = total > LOG_TAIL ? total - LOG_TAIL : 0;
+            size_t n = s_cfg.virtual_read(path, from, s_buf, LOG_TAIL, &total, s_cfg.user);
+            n = n == (size_t)-1 ? 0 : n;
+            send_line(fd, "log %u", (unsigned)n);
+            send_all(fd, (const char*)s_buf, n);
+            send_line(fd, "%s", "");
+            return;
+        }
+    }
     int lf = path != NULL ? open(path, O_RDONLY) : -1;
     if (lf < 0) {
         send_line(fd, "log 0");
