@@ -88,7 +88,7 @@ FLAG_RELAUNCH, FLAG_LAUNCH, FLAG_VERSION, FLAG_STAGE = 1, 2, 4, 8
 VERSION_MAX = 47  # the console keeps at most this many characters of the incoming version text
 # Console errors after which a direct install is worth retrying through the SD card (--stage):
 # crc mismatch, AM start, connection closed, receive timeout, AM write, AM commit.
-STAGE_RETRY_CODES = {5, 13, 14, 15, 17, 18}
+STAGE_RETRY_CODES = {5, 13, 14, 15, 17, 18}  # not 26: already installed needs no retry
 MAX_ARGS = 0x2F0
 THREEDSLINK = ["/opt/devkitpro/tools/bin/3dslink", "3dslink"]
 HERE = Path(__file__).resolve().parent
@@ -335,14 +335,54 @@ def push_with_fallback(args, cia, flags, switches):
     return last, tid
 
 
+ERR_ALREADY_INSTALLED = 26  # the console's reply: AM refused the write, this title and version are installed
+
+
+def pong_version(pong):
+    """The version text from a pong line ("... version=#12 abc1234 kind=cia ..."; the text may hold spaces)."""
+    m = re.search(r"\bversion=(.*?) kind=", pong or "")
+    return m.group(1).strip() if m else ""
+
+
+def already_installed(args, cia):
+    """True if the console runs the build this CIA holds: the CIA's version text (the .version sidecar or
+    --version-text) equals the version in the console's pong. No text on either side = unknown = False."""
+    want = version_text(args, cia).decode(errors="replace").strip()
+    if not want:
+        return False
+    have = pong_version(ping_line(args))
+    return bool(have) and have != "?" and have == want
+
+
+def relaunch_only(args):
+    """The install step is not needed: relaunch with the new switches (or launch the title)."""
+    print("devupdate: already installed; the console runs this build, relaunching with the new switches only")
+    if args.no_relaunch:
+        print("devupdate: done")
+        return 0
+    sw = switch_bytes(args.switches)
+    link = Link(args)
+    with link.connect() as s:
+        if args.launch:
+            tid = cia_title_id(Path(args.cia).read_bytes())
+            s.sendall(header("launch", args=sw, title_id=tid, token=args.token) + sw)
+        else:
+            s.sendall(header("restart", args=sw, token=args.token) + sw)
+        return finish(link.lines(s, print_line))
+
+
 def cmd_push(args):
     if use_ftp(args):
         return ftp_push(args, args.cia)
     preflight_report(args)
+    if not getattr(args, "force_install", False) and not args.bad_crc and already_installed(args, args.cia):
+        return relaunch_only(args)
     flags = 0 if args.no_relaunch else FLAG_RELAUNCH
     if args.launch:
         flags = FLAG_LAUNCH
     last, tid = push_with_fallback(args, args.cia, flags, args.switches)
+    if error_code(last) == ERR_ALREADY_INSTALLED and not getattr(args, "force_install", False):
+        return relaunch_only(args)
     status = finish(last)
     if status == 0 and args.wait and not args.no_relaunch:
         print(f"devupdate: waiting up to {args.wait} s for the title to answer again")
@@ -2173,6 +2213,8 @@ def main():
                    help="write the CIA to the SD card first, check it there, then install from the file "
                         "(a slow or broken network cannot break AM's stream); a failed direct install retries this way by itself")
     p.add_argument("--break-after", type=int, default=0, help=argparse.SUPPRESS)  # test: break a direct push after N KiB
+    p.add_argument("--force-install", action="store_true",
+                   help="install even if the console already runs this build (default: relaunch only)")
     p.add_argument("--no-stage-fallback", action="store_true", help="do not retry with --stage after a failed direct install")
     p.add_argument("--bad-crc", action="store_true", help="send a wrong CRC (test: the install must be refused)")
     p.add_argument("--no-report", action="store_true", help="do not save the crash report first (when the console is in recovery)")

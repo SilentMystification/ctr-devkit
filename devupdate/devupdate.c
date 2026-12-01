@@ -479,6 +479,10 @@ typedef struct {
     Result rc;        /* the last AM or store result */
 } Sink;
 
+/* AM result 0xC8E083FC: level status, summary invalid argument, module AM, description "already exists". */
+#define DU_AM_ALREADY_INSTALLED 0xC8E083FCu
+#define DU_ERR_ALREADY_INSTALLED 26 /* the reply "error 26 already installed ...": the PC tool relaunches only */
+
 static bool sink_am(Sink* k, u32 off, const u8* p, u32 n) {
     u32 written = 0;
     k->rc = FSFILE_Write(k->cia, &written, off, p, n, 0);
@@ -716,6 +720,12 @@ static void do_push(int fd, const Header* h, const char* args, bool recovery) {
     du_view_step("AM: start CIA install");
     Result rc = AM_StartCiaInstall(MEDIATYPE_SD, &cia);
     if (R_FAILED(rc)) {
+        /* A slot left over from an earlier install may still be closing: AM gives no handle to cancel it with,
+         * so wait a moment and ask once more. */
+        svcSleepThread(500000000LL);
+        rc = AM_StartCiaInstall(MEDIATYPE_SD, &cia);
+    }
+    if (R_FAILED(rc)) {
         push_fail(fd, 13, "am-start", 0, rc, "AM_StartCiaInstall failed");
         goto fail_cleanup;
     }
@@ -733,6 +743,12 @@ static void do_push(int fd, const Header* h, const char* args, bool recovery) {
     }
     if (pr != PUMP_OK) {
         AM_CancelCIAInstall(cia);
+        if (pr == PUMP_SINK && k.rc == DU_AM_ALREADY_INSTALLED) {
+            /* AM refuses the first write when this title and version are already installed (and running). */
+            push_fail(fd, DU_ERR_ALREADY_INSTALLED, stage ? "am-write-staged" : "am-write", done, k.rc,
+                      "already installed");
+            goto fail_cleanup;
+        }
         pump_fail(fd, pr, stage ? "am-write-staged" : "am-write", done, k.rc);
         log_msg(0, "devupdate: transfer failed (%d) after %lu bytes, install cancelled", pr, (unsigned long)done);
         goto fail_cleanup;
