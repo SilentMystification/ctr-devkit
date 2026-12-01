@@ -37,6 +37,7 @@
 #include "ctrdk/fbtext.h"
 
 #define HANDLER_STACK_BYTES 0x4000
+#define WD_STACK_BYTES 0x4000
 #define STACK_PATTERN 0xA5A5A5A5u
 #define MAX_THREADS 24
 #define CHAIN_MAX 64
@@ -1186,9 +1187,11 @@ void crash_start(void) {
         aptHook(&s_apt_cookie, apt_hook, NULL);
     }
     if (s_wd_thread == NULL) {
-        s_wd_thread = threadCreate(watchdog_main, NULL, 8 * 1024, 0x3F, 1, false);
+        /* 16 KiB: after a missed deadline this thread runs the exit hooks, the log and aptExit itself (the frames
+         * of one log line are 2 KiB: watchdog_main, log_msg, the app's log function, vsnprintf) */
+        s_wd_thread = threadCreate(watchdog_main, NULL, WD_STACK_BYTES, 0x3F, 1, false);
         if (s_wd_thread == NULL) {
-            s_wd_thread = threadCreate(watchdog_main, NULL, 8 * 1024, 0x3F, 0, false);
+            s_wd_thread = threadCreate(watchdog_main, NULL, WD_STACK_BYTES, 0x3F, 0, false);
         }
     }
     if (s_guard_thread == NULL) {

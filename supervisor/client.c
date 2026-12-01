@@ -748,7 +748,9 @@ void ctrdk_supervisor_heartbeat(uint32_t frame, uint32_t flags) {
     if (!s_hb_started) {
         s_hb_started = 1;
         /* Lowest priority on the app's own core: it runs while the game thread waits (vblank). */
-        threadCreate(hb_main, NULL, 0x1000, 0x3F, -2, true);
+        /* 8 KiB: hb_main calls ctrdk_supervisor_ensure (file reads, snprintf with 64-bit values, the preflight's
+         * 512-byte block): 2.4 KiB of frames measured, too near the old 4 KiB (a thread stack has no guard page) */
+        threadCreate(hb_main, NULL, 0x2000, 0x3F, -2, true);
     }
 }
 
