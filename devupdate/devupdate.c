@@ -77,6 +77,7 @@ typedef DuHeader Header;
 #define CMD_LAUNCH DU_CMD_LAUNCH
 #define CMD_FILES DU_CMD_FILES
 #define CMD_QUEUE DU_CMD_QUEUE
+#define CMD_SET DU_CMD_SET
 #define FLAG_RELAUNCH DU_FLAG_RELAUNCH
 #define FLAG_LAUNCH DU_FLAG_LAUNCH
 #define FLAG_VERSION DU_FLAG_VERSION
@@ -879,7 +880,32 @@ static int request_of(u16 cmd) {
     case CMD_LAUNCH: return DEVUPDATE_REQ_LAUNCH;
     case CMD_FILES: return DEVUPDATE_REQ_FILES;
     case CMD_QUEUE: return DEVUPDATE_REQ_QUEUE;
+    case CMD_SET: return DEVUPDATE_REQ_SET;
     default: return DEVUPDATE_REQ_NONE;
+    }
+}
+
+/* set: "key=value" for the app's on_set callback (a live change; refused in recovery mode: the app is not running). */
+static void do_set(int fd, char* args, bool recovery) {
+    char* eq = strchr(args, '=');
+    if (recovery || s_cfg.on_set == NULL || eq == NULL || eq == args) {
+        send_line(fd, "error 30 %s", recovery ? "no live changes in recovery mode"
+                                      : s_cfg.on_set == NULL ? "this app takes no live changes" : "set needs key=value");
+        return;
+    }
+    *eq = '\0';
+    char reply[96];
+    reply[0] = '\0';
+    static const char* const k_set[] = {"Live change"};
+    du_view_plan(1, k_set);
+    du_view_main(0);
+    du_view_step("set %.23s", args);
+    int rc = s_cfg.on_set(args, eq + 1, reply, sizeof(reply), s_cfg.user);
+    if (rc == 0) {
+        send_line(fd, "ok %s", reply);
+        send_line(fd, "done");
+    } else {
+        send_line(fd, "error 30 %s", reply[0] != '\0' ? reply : "refused");
     }
 }
 
@@ -966,6 +992,7 @@ static void handle_client(int fd, bool recovery, const char* peer) {
         hand_over(fd, h.title_id == s_title_id, h.title_id, args, recovery);
         break;
     case CMD_PUSH: do_push(fd, &h, args, recovery); break;
+    case CMD_SET: do_set(fd, args, recovery); break;
     case CMD_FILES:
         du_view_plan(1, k_files);
         du_view_main(0);

@@ -78,7 +78,7 @@ from pathlib import Path
 
 MAGIC = b"CDU1"
 VERSION = 1
-CMD = {"ping": 1, "push": 2, "restart": 3, "report": 4, "launch": 5, "files": 6, "queue": 7,
+CMD = {"ping": 1, "push": 2, "restart": 3, "report": 4, "launch": 5, "files": 6, "queue": 7, "set": 8,
        # 0x100 and up: the supervisor's own commands (libs/ctr-devkit/supervisor/, include/ctrdk/supervisor.h)
        "sv_status": 0x101, "sv_terminate": 0x102, "sv_launch": 0x103, "sv_watch": 0x104, "sv_reboot": 0x105,
        "sv_exit": 0x106, "sv_title": 0x107, "sv_snap": 0x108, "sv_gdb": 0x109, "sv_autostart": 0x10A}
@@ -166,6 +166,22 @@ def finish(last):
         return 0
     print(f"devupdate: {last}")
     return 1
+
+
+def cmd_set(args):
+    """set key=value [key=value ...]: live switch changes while the app runs (the app's on_set decides which are allowed).
+    Exit status 1 as soon as one is refused; the ones before it were applied."""
+    for kv in args.pairs:
+        if "=" not in kv or kv.startswith("="):
+            raise SystemExit(f"devupdate: set needs key=value, got '{kv}'")
+        sw = switch_bytes(kv)
+        link = Link(args)
+        with link.connect() as s:
+            s.sendall(header("set", args=sw, token=args.token) + sw)
+            rc = finish(link.lines(s, print_line))
+        if rc != 0:
+            return rc
+    return 0
 
 
 def cmd_ping(args):
@@ -2277,6 +2293,8 @@ def main():
     p = sub.add_parser("restart", help="relaunch with switches")
     p.add_argument("switches", nargs="*")
     p.add_argument("--no-report", action="store_true", help="do not save the crash report first (when the console is in recovery)")
+    p = sub.add_parser("set", help="change switches live (no relaunch): the app's allow-list decides")
+    p.add_argument("pairs", nargs="+", metavar="key=value")
     p = sub.add_parser("report", help="the crash report and the log tail")
     p.add_argument("--out")
     p = sub.add_parser("launch", help="jump into an installed title")
@@ -2384,7 +2402,7 @@ def main():
     if not args.ip:
         ap.error("give --ip or set N3DS_IP (Azahar: --ip 127.0.0.1)")
     try:
-        return {"ping": cmd_ping, "push": cmd_push, "restart": cmd_restart, "report": cmd_report,
+        return {"ping": cmd_ping, "push": cmd_push, "restart": cmd_restart, "report": cmd_report, "set": cmd_set,
                 "launch": cmd_launch, "bootstrap": cmd_bootstrap, "files": cmd_files, "queue": cmd_queue,
                 "log": cmd_log, "supervisor": cmd_supervisor, "loop": cmd_loop,
                 "luma-dumps": cmd_luma_dumps, "debug": cmd_debug}[args.cmd](args)

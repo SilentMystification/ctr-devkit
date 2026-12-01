@@ -107,6 +107,10 @@ devupdate.py bootstrap --cia build/app.cia --switches "..."   # first install, n
 
 `bootstrap` sends `devupdate-boot.3dsx` to the Homebrew Launcher with 3dslink (press Y there first). It waits for the bootstrap to answer, pushes the CIA, and the bootstrap installs it and jumps into it with the switches as deliver arguments. From then on, the installed title's own devupdate takes over.
 
+### Live changes (`set`)
+
+`devupdate.py set key=value [key=value ...]` sends each pair to the app's `DevUpdateConfig.on_set` callback while the title runs (no relaunch). The callback runs on the server thread: it checks the key against the app's own allow-list and queues the change, and the app applies it at a frame boundary. The device answers `ok <text>` and `done`, or `error 30 <reason>` (exit status 1). Without `on_set`, every set is refused. The library keeps no list of keys: which switches may change live is the app's decision.
+
 ### Files and the test-run queue
 
 Two more commands, for running a series of tests on the console with nobody there (no live scripting; everything is sent first). Both work in one folder the app chooses with `files_dir` (a path relative to its working directory, e.g. `queue` for `sdmc:/3ds/<app>/queue/`); the PC cannot reach anything outside it.

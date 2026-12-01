@@ -17,6 +17,7 @@
  *   files    put/get/ls/rm in one app-chosen SD folder (files_dir), CRC32-checked
  *   queue    add/list/clear/start/status: a list of test runs that the title
  *            works through by relaunching itself (see "Queue" below)
+ *   set      "key=value" to the app's on_set callback while it runs (a live switch change, no relaunch)
  * The device answers with text lines and ends each request with "done" or
  * "error <code> <text>".
  *
@@ -89,7 +90,8 @@ typedef enum {
     DEVUPDATE_REQ_PING,
     DEVUPDATE_REQ_REPORT,
     DEVUPDATE_REQ_RECOVERY, /* recovery mode starting (no PC request) */
-    DEVUPDATE_REQ_QUEUE_RUN /* a queue entry ended: the library relaunches for the next */
+    DEVUPDATE_REQ_QUEUE_RUN, /* a queue entry ended: the library relaunches for the next */
+    DEVUPDATE_REQ_SET        /* a live key=value change */
 } DevUpdateRequest;
 
 typedef struct {
@@ -213,6 +215,12 @@ typedef struct {
     const char* files_ro_dir;
     const DevUpdateStore* store;     /* NULL = stdio */
     const char* queue_padfile_key;   /* switch word that gets an entry's padfile; NULL = "padfile" */
+    /* The "set" command: the PC sent the text "key=value" (the arguments are split at the first '='; value may be
+     * ""). Runs on the server thread, not the app's main thread: it only checks and queues, and the app applies the
+     * change at its next frame boundary. Return 0 to accept (reply: a short text sent as "ok <reply>") or a
+     * non-zero code to refuse (reply: the reason, sent as "error 30 <reply>"). reply has room for reply_n bytes and
+     * starts as "". NULL: every set is refused. */
+    int (*on_set)(const char* key, const char* value, char* reply, size_t reply_n, void* user);
     /* Informational messages: level 0 error, 1 warning, 2 info. */
     void (*log)(int level, const char* text, void* user);
     void* user;

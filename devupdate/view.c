@@ -300,6 +300,7 @@ static const char* request_word(const DevUpdateProgress* p) {
     case DEVUPDATE_REQ_REPORT: return "report";
     case DEVUPDATE_REQ_RECOVERY: return "recovery mode";
     case DEVUPDATE_REQ_QUEUE_RUN: return "queue run";
+    case DEVUPDATE_REQ_SET: return "set";
     default: return "-";
     }
 }
