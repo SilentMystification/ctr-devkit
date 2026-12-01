@@ -63,7 +63,10 @@ typedef struct {
 typedef enum {
     CRASH_STAGE_SCREEN = 0, /* before the crash screen: take the GPU down (must not wait for other threads) */
     CRASH_STAGE_REPORT_END, /* after the screen, at the end of a complete report: release audio */
-    CRASH_STAGE_EXIT,       /* every exit the library makes: restore system settings, close files */
+    CRASH_STAGE_EXIT,       /* every exit the library makes, before aptExit: hand services back (an app's GPU hook:
+                             * reset a hung GPU, gfxExit, so the HOME Menu gets a working GPU), restore system
+                             * settings, close files. Each hook bounds its own waits; the watchdog deadline (6 s)
+                             * and the guard end the process if one does not return. */
     CRASH_STAGE_COUNT
 } CrashStage;
 
@@ -155,8 +158,9 @@ void crash_vfatal_at(uint32_t pc, uint32_t sp, const char* fmt, va_list ap) __at
 /* Runs a self test now: "segv", "null", "undef", "fatal", "break", "hang", "self". */
 void crash_test(const char* kind);
 
-/* The crash exit: waits for holds (up to 1 s), runs the EXIT hooks and ends
- * the process with svcExitProcess. */
+/* The crash exit: waits for holds (up to 1 s), runs the EXIT hooks, aptExit
+ * (the HOME Menu takes the screens back; bounded by the watchdog) and ends the
+ * process with svcExitProcess. */
 void crash_exit_process(void) __attribute__((noreturn));
 /* From a recovery service: ends the crashed thread's wait. chainload: run
  * aptExit() before the exit, so a chainloader set with aptSetChainloader*

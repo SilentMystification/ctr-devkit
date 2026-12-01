@@ -319,11 +319,21 @@ void crash_exit_process(void) {
     static volatile int s_exit_started;
     if (!__atomic_exchange_n(&s_exit_started, 1, __ATOMIC_ACQ_REL)) {
         STAGE("exit");
-        crash_guard_arm("exit", 8000); /* the hold wait, the EXIT hooks and aptExit together */
+        crash_guard_arm("exit", 12000); /* the hold wait, the EXIT hooks and aptExit together */
         for (int i = 0; i < 100 && s_wd_hold; i++) {
             svcSleepThread(10000000LL); /* a running save gets up to 1 s */
         }
+        /* The EXIT hooks hand system services back before aptExit (an app's GPU hook: reset a hung GPU, gfxExit),
+         * so the HOME Menu gets them in a usable state. Each hook bounds its own waits; the watchdog deadline
+         * (6 s from here) and the guard cover a hook that does not return. */
+        STAGE("exit hooks");
+        s_deadline_exit = 1;
+        if (s_crash_ms == 0) {
+            s_crash_ms = uptime_ms() | 1u; /* an exit with no crash (the updater's deadline): the watchdog times it too */
+        }
+        s_deadline_ms = (uptime_ms() + 6000u) | 1u;
         run_hooks(CRASH_STAGE_EXIT);
+        STAGE("aptExit");
         if (s_report_fd >= 0) {
             close(s_report_fd);
             s_report_fd = -1;
