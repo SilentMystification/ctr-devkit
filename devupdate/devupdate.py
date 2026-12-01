@@ -226,12 +226,52 @@ def push(args, cia_path, flags, switches, bad_crc=False, stage=False):
     print(f"devupdate: pushing {cia_path} ({len(data)} bytes, title {tid:016x}, crc {crc:08x}) to {args.ip}:{args.port}"
           + (" via the SD card (--stage)" if stage else ""))
     link = Link(args)
-    with link.connect() as s:
+    s, tries = None, 0
+    while s is None:
+        tries += 1
+        try:
+            s = link.connect()
+        except OSError:
+            if tries >= 3:
+                raise
+            time.sleep(2)
+    TIMING["tries"] += tries
+    mark("connect")
+    with s:
+        return _push_stream(args, link, s, data, tid, crc, sw, vt, flags, stage)
+
+
+# Stage times of one push, printed as one line at its end (cmd_push sets t0).
+TIMING = {"t0": time.monotonic(), "marks": {}, "tries": 0}
+
+
+def mark(name):
+    TIMING["marks"].setdefault(name, time.monotonic() - TIMING["t0"])
+
+
+def print_push_timing():
+    """One line: seconds since the start of cmd_push at each stage that was reached."""
+    marks, tries = TIMING["marks"], TIMING["tries"]
+    names = [("connect", "connect"), ("ping", "version ping"), ("ack", "install ack"), ("first", "first byte sent"),
+             ("last", "last byte sent"), ("installed", "install done"), ("relaunch", "relaunch answered")]
+    parts = [f"{label} {marks[k]:.1f}" for k, label in names if k in marks]
+    print(f"devupdate: timing (s since start, {tries} connect tries): " + ", ".join(parts), flush=True)
+
+
+def _push_stream(args, link, s, data, tid, crc, sw, vt, flags, stage):
+    if True:
         s.sendall(request_prefix("push", flags, sw, vt, len(data), crc, tid, args.token))
         result = {}
 
+        def on_line(line, s_, buf):
+            if line.startswith("ok receiving"):
+                mark("ack")
+            elif line.startswith("installed"):
+                mark("installed")
+            print_line(line, s_, buf)
+
         def reader():
-            result["last"] = link.lines(s, print_line)
+            result["last"] = link.lines(s, on_line)
 
         t = threading.Thread(target=reader, daemon=True)
         t.start()
@@ -246,7 +286,10 @@ def push(args, cia_path, flags, switches, bad_crc=False, stage=False):
                     s.shutdown(socket.SHUT_RDWR)
                     t.join(5)
                     return "error 14 connection closed by this tool (--break-after)", tid
+                if off == 0:
+                    mark("first")
                 s.sendall(view[off:off + 65536])
+            mark("last")
         except OSError as e:
             t.join(5)
             return result.get("last") or f"error send failed: {e}", tid
@@ -374,9 +417,19 @@ def relaunch_only(args):
 def cmd_push(args):
     if use_ftp(args):
         return ftp_push(args, args.cia)
+    TIMING.update(t0=time.monotonic(), marks={}, tries=0)
+    try:
+        return _cmd_push(args)
+    finally:
+        print_push_timing()
+
+
+def _cmd_push(args):
     preflight_report(args)
     if not getattr(args, "force_install", False) and not args.bad_crc and already_installed(args, args.cia):
+        mark("ping")
         return relaunch_only(args)
+    mark("ping")
     flags = 0 if args.no_relaunch else FLAG_RELAUNCH
     if args.launch:
         flags = FLAG_LAUNCH
@@ -388,6 +441,8 @@ def cmd_push(args):
         print(f"devupdate: waiting up to {args.wait} s for the title to answer again")
         time.sleep(2)
         pong = wait_ping(args, args.wait)
+        if pong:
+            mark("relaunch")
         print(f"devupdate: {pong}" if pong else "devupdate: no answer after the relaunch")
         status = 0 if pong else 1
     return status
