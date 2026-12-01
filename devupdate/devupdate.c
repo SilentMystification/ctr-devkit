@@ -239,7 +239,13 @@ static void close_listener(void) {
 static void set_next(bool self, u64 tid, const char* args) {
     memset(s_next_args, 0, sizeof(s_next_args));
     memcpy(s_next_args, ARG_PREFIX, ARG_PREFIX_LEN);
-    strncpy(s_next_args + ARG_PREFIX_LEN, args, sizeof(s_next_args) - ARG_PREFIX_LEN - 1);
+    size_t cap = sizeof(s_next_args) - ARG_PREFIX_LEN - 1;
+    size_t len = strnlen(args, cap + 1);
+    if (len > cap) {
+        len = cap;
+        log_msg(1, "next-launch arguments truncated to %u bytes", (unsigned)cap);
+    }
+    memcpy(s_next_args + ARG_PREFIX_LEN, args, len); /* s_next_args was zeroed: the string stays terminated */
     s_jump_self = self;
     s_jump_tid = tid;
 }
@@ -752,7 +758,7 @@ static void do_push(int fd, const Header* h, const char* args, bool recovery) {
     }
     if (pr != PUMP_OK) {
         AM_CancelCIAInstall(cia);
-        if (pr == PUMP_SINK && k.rc == DU_AM_ALREADY_INSTALLED) {
+        if (pr == PUMP_SINK && (u32)k.rc == DU_AM_ALREADY_INSTALLED) {
             /* AM refuses the first write when this title and version are already installed (and running). */
             push_fail(fd, DU_ERR_ALREADY_INSTALLED, stage ? "am-write-staged" : "am-write", done, k.rc,
                       "already installed");
