@@ -624,6 +624,20 @@ static bool bottom_draw_cpu(void) {
     if (s_nchain == 0) {
         fbtext_line(&t, row, "(none)", FBTEXT_DIM);
     }
+    if (s_info.uptime_text != NULL && t.cols > 0 && t.cols < (int)sizeof(line) && t.rows > 1) {
+        /* the last row, right-aligned (the call chain stops at row 28) */
+        char up[32];
+        up[0] = '\0';
+        s_info.uptime_text(up, (int)sizeof(up));
+        int n = (int)strlen(up);
+        if (n > t.cols) {
+            n = t.cols;
+        }
+        memset(line, ' ', (size_t)t.cols);
+        memcpy(line + (t.cols - n), up, (size_t)n);
+        line[t.cols] = '\0';
+        fbtext_line(&t, t.rows - 1, line, FBTEXT_DIM);
+    }
     fbtext_flush(&t);
     return true;
 }
@@ -872,7 +886,10 @@ static void crash_report(CrashInfo* ci, int thread_dump_stuck) {
     report_sync();
     if (drawn && s_cfg.screen_dump != NULL) {
         dump_screen(s_cfg.screen_dump, GFX_TOP, "top");
+        /* the bottom is double-buffered and the draw ended with a swap: swap back to read what was drawn, then forward */
+        gfxSwapBuffers();
         dump_screen(s_cfg.screen_dump, GFX_BOTTOM, "bottom");
+        gfxSwapBuffers();
     }
     STAGE("waiting");
     crash_screen_wait(recovery, apt);

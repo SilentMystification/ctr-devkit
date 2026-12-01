@@ -57,6 +57,9 @@ typedef struct {
     /* Largest free linear block in bytes, for the memory line; NULL = not shown. Called on the crash path: it
      * must be bounded and must not block (the game side owns the allocator, so the library does not guess). */
     unsigned (*linear_largest)(void);
+    /* Writes the uptime text ("uptime 1:23:45") into out (n bytes) for the bottom screen's last row, right-aligned;
+     * NULL = not shown. Called on the crash path: no locks, no allocation (read the system tick and format). */
+    void (*uptime_text)(char* out, int n);
 } CrashAppInfo;
 
 /* When a shutdown hook runs. Hooks of a stage run in ascending order. */

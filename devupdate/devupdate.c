@@ -483,9 +483,16 @@ typedef struct {
 #define DU_AM_ALREADY_INSTALLED 0xC8E083FCu
 #define DU_ERR_ALREADY_INSTALLED 26 /* the reply "error 26 already installed ...": the PC tool relaunches only */
 
+static u64 s_push_t0; /* svcGetSystemTick at the start of do_push: the timing log lines count from here */
+
+static u32 push_ms(void) { return (u32)((svcGetSystemTick() - s_push_t0) / (SYSCLOCK_ARM11 / 1000)); }
+
 static bool sink_am(Sink* k, u32 off, const u8* p, u32 n) {
     u32 written = 0;
     k->rc = FSFILE_Write(k->cia, &written, off, p, n, 0);
+    if (off == 0) {
+        log_msg(2, "devupdate: timing: first write to AM done %lu ms after the request", (unsigned long)push_ms());
+    }
     if (R_SUCCEEDED(k->rc) && written != n) {
         k->rc = 0xE0000000u | written; /* a short write: report the length that went in */
     }
@@ -663,6 +670,7 @@ static FILE* stage_receive(int fd, const Header* h, char* path, size_t path_n) {
 }
 
 static void do_push(int fd, const Header* h, const char* args, bool recovery) {
+    s_push_t0 = svcGetSystemTick();
     if (envIsHomebrew() && !s_cfg.allow_3dsx_install) {
         send_line(fd, "error 10 this app runs as a 3dsx: CIA installs are off (use 3dslink, or the bootstrap)");
         return;
@@ -729,6 +737,7 @@ static void do_push(int fd, const Header* h, const char* args, bool recovery) {
         push_fail(fd, 13, "am-start", 0, rc, "AM_StartCiaInstall failed");
         goto fail_cleanup;
     }
+    log_msg(2, "devupdate: timing: AM_StartCiaInstall done %lu ms after the request", (unsigned long)push_ms());
     du_view_end(true, NULL);
     k.cia = cia;
     if (stage) {
