@@ -664,30 +664,26 @@ static Res run_scene(Scene* s) {
     }
     u8* qtm = (u8*)g.cfg.qtm;
     u8* blk = s->rt_linear ? g.blk_l : g.blk_v;
-    /* Sentinel fill. The CPU must not write VRAM (the CIA maps it read-only: data abort), so the pattern is
-     * written to the linear staging buffer and copied in by the GPU. A GX fill of the block would overlap the
-     * render target surface in an emulator's cache; a copy does not. */
-    {
-        u32* p = (u32*)g.stage;
+    /* Sentinel fill. The CPU must not write VRAM (the CIA maps it read-only: data abort). A VRAM block is filled
+     * by the GPU memory fill unit (32 bit fill, PSC0 event); a big TextureCopy from a staging buffer hung the PPF
+     * on the console and left the GPU dead (2026-12-03). A linear block is filled by the CPU. */
+    if (s->rt_linear) {
+        u32* p = (u32*)blk;
         for (u32 i = 0; i < BLK_BYTES / 4; i++) {
             p[i] = SENT;
         }
-        flush_dc(g.stage, BLK_BYTES);
-        if (!s->rt_linear) {
-            LightEvent_Clear(&g.ev[GSPGPU_EVENT_PPF]);
-            Result frc = GX_TextureCopy((u32*)g.stage, GX_BUFFER_DIM(BLK_BYTES >> 4, 0), (u32*)blk, GX_BUFFER_DIM(BLK_BYTES >> 4, 0),
-                                        BLK_BYTES, GX_TRANSFER_RAW_COPY(1));
-            if (R_FAILED(frc)) {
-                res_set(&r, R_ERR, "sentinel TextureCopy to VRAM rc=%08lX", (unsigned long)frc);
-                return r;
-            }
-            if (!ev_wait(GSPGPU_EVENT_PPF, g.timeout_ms)) {
-                res_set(&r, R_HANG, "sentinel TextureCopy to VRAM: no PPF in %d ms", g.timeout_ms);
-                return r;
-            }
-        } else {
-            memcpy(blk, g.stage, BLK_BYTES);
-            flush_dc(blk, BLK_BYTES);
+        flush_dc(blk, BLK_BYTES);
+    } else {
+        LightEvent_Clear(&g.ev[GSPGPU_EVENT_PSC0]);
+        Result frc = GX_MemoryFill((u32*)blk, SENT, (u32*)(blk + BLK_BYTES), GX_FILL_TRIGGER | GX_FILL_32BIT_DEPTH, NULL, 0,
+                                   NULL, 0);
+        if (R_FAILED(frc)) {
+            res_set(&r, R_ERR, "sentinel MemoryFill of VRAM rc=%08lX", (unsigned long)frc);
+            return r;
+        }
+        if (!ev_wait(GSPGPU_EVENT_PSC0, g.timeout_ms)) {
+            res_set(&r, R_HANG, "sentinel MemoryFill of VRAM: no PSC0 in %d ms", g.timeout_ms);
+            return r;
         }
     }
 
