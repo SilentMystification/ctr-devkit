@@ -664,13 +664,31 @@ static Res run_scene(Scene* s) {
     }
     u8* qtm = (u8*)g.cfg.qtm;
     u8* blk = s->rt_linear ? g.blk_l : g.blk_v;
-    /* CPU fill: a GX fill of the whole block overlaps the render target surface in an emulator's cache. */
+    /* Sentinel fill. The CPU must not write VRAM (the CIA maps it read-only: data abort), so the pattern is
+     * written to the linear staging buffer and copied in by the GPU. A GX fill of the block would overlap the
+     * render target surface in an emulator's cache; a copy does not. */
     {
-        u32* p = (u32*)blk;
+        u32* p = (u32*)g.stage;
         for (u32 i = 0; i < BLK_BYTES / 4; i++) {
             p[i] = SENT;
         }
-        flush_dc(blk, BLK_BYTES);
+        flush_dc(g.stage, BLK_BYTES);
+        if (!s->rt_linear) {
+            LightEvent_Clear(&g.ev[GSPGPU_EVENT_PPF]);
+            Result frc = GX_TextureCopy((u32*)g.stage, GX_BUFFER_DIM(BLK_BYTES >> 4, 0), (u32*)blk, GX_BUFFER_DIM(BLK_BYTES >> 4, 0),
+                                        BLK_BYTES, GX_TRANSFER_RAW_COPY(1));
+            if (R_FAILED(frc)) {
+                res_set(&r, R_ERR, "sentinel TextureCopy to VRAM rc=%08lX", (unsigned long)frc);
+                return r;
+            }
+            if (!ev_wait(GSPGPU_EVENT_PPF, g.timeout_ms)) {
+                res_set(&r, R_HANG, "sentinel TextureCopy to VRAM: no PPF in %d ms", g.timeout_ms);
+                return r;
+            }
+        } else {
+            memcpy(blk, g.stage, BLK_BYTES);
+            flush_dc(blk, BLK_BYTES);
+        }
     }
 
     memset(g.vb, 0, 64 * 1024);
