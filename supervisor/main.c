@@ -51,20 +51,27 @@ void __system_allocateHeaps(void) {
     mappableInit(OS_MAP_AREA_BEGIN, OS_MAP_AREA_END);
 }
 
+/* What __appInit did, logged once the log file is enabled (nothing can be logged before the SD card is mounted). */
+static Result s_init_srv, s_init_fs;
+static int s_init_srv_tries;
+
 void __appInit(void) {
     /* srv may not be up yet at boot; 0xD88007FA is "port full / not ready", retried like Luma's own modules. */
-    Result r;
+    Result r = 0;
     for (int i = 0; i < 200; i++) {
         r = srvInit();
+        s_init_srv_tries = i + 1;
         if (r != (Result)0xD88007FA) {
             break;
         }
         svcSleepThread(50000000LL);
     }
+    s_init_srv = r;
     if (R_FAILED(r)) {
         svcExitProcess();
     }
-    if (R_FAILED(fsInit())) {
+    s_init_fs = fsInit();
+    if (R_FAILED(s_init_fs)) {
         svcExitProcess();
     }
     archiveMountSdmc();
@@ -103,11 +110,21 @@ void sv_guard_thread(int i) {
 
 static volatile bool s_quit;
 static SvConfig s_cfg;
+static void* s_soc_buf; /* allocated first in main, while the heap is empty */
+
+/* The heap's state as one log line (newlib's malloc over the fixed fake heap: HEAP_SIZE + SOC_SIZE + 0x1000). */
+void sv_heap_report(char* out, size_t n) {
+    struct mallinfo mi = mallinfo();
+    snprintf(out, n, "heap total 0x%lx, malloc arena 0x%lx in use 0x%lx free 0x%lx, soc buffer %p (0x%x bytes)",
+             (unsigned long)(fake_heap_end - fake_heap_start), (unsigned long)mi.arena, (unsigned long)mi.uordblks,
+             (unsigned long)mi.fordblks, s_soc_buf, SOC_SIZE);
+}
 
 static void server_main(void* arg) {
     (void)arg;
     sv_guard_thread(1);
-    void* soc_buf = memalign(0x1000, SOC_SIZE);
+    void* soc_buf = s_soc_buf;
+    sv_log("supervisor: server thread started, soc buffer %p", soc_buf);
     if (soc_buf == NULL) {
         sv_log("supervisor: no memory for the soc:U context (%d bytes, heap %d): the network never starts", SOC_SIZE, HEAP_SIZE);
     }
@@ -129,6 +146,7 @@ static void server_main(void* arg) {
         } else if (!reg) {
             why = 3;
         } else if (R_SUCCEEDED(rs = socInit(soc_buf, SOC_SIZE))) {
+            sv_log("supervisor: socInit ok (try %d)", tries);
             break;
         } else {
             why = 4;
@@ -142,7 +160,7 @@ static void server_main(void* arg) {
         tries++;
         svcSleepThread(1000000000LL);
     }
-    sv_log("supervisor %s up", s_cfg.version);
+    sv_log("supervisor %s up: network ready, entering the server loop", s_cfg.version);
     sv_serve(&s_cfg, &s_quit);
 }
 
@@ -202,22 +220,44 @@ int main(void) {
     /* No service request may wait for a free session (pm:app has 4 system-wide): a full port fails at once. */
     srvSetBlockingPolicy(true);
     sv_log_enable_file(s_cfg.log_file);
+    /* Every init step is logged (supervisor.log), so a silent stop shows where it stopped (2026-12-03: port 5051
+     * never opened and nothing said why). The last line in the log is the step that did not finish. */
+    sv_log("supervisor: init: srvInit %08lx after %d tries, fsInit %08lx, SD mounted, config enabled=%d",
+           (unsigned long)s_init_srv, s_init_srv_tries, (unsigned long)s_init_fs, s_cfg.enabled ? 1 : 0);
+    s_soc_buf = memalign(0x1000, SOC_SIZE); /* first allocation of the process: the heap is empty, so this fits */
+    {
+        char hl[160];
+        sv_heap_report(hl, sizeof(hl));
+        sv_log("supervisor: init: %s", hl);
+    }
     sv_log("supervisor %s start: game %016llx dir %s watch %lu gpureset %d launch %s ndm_hold %d", s_cfg.version,
            (unsigned long long)s_cfg.game_title_id, s_cfg.dir[0] ? s_cfg.dir : "none", (unsigned long)s_cfg.watch_s,
            s_cfg.gpureset, s_cfg.launch_pm ? "pm" : "ns", s_cfg.ndm_hold ? 1 : 0);
     if (s_cfg.ndm_hold) {
         sv_log("supervisor: NDM infrastructure hold: %08lx", (unsigned long)sv_ndm_hold(true));
     }
-    sv_hb_start(); /* before the network: heartbeats count from the game's first frame */
+    bool hb_ok = sv_hb_start(); /* before the network: heartbeats count from the game's first frame */
     sv_hb_set_debug(s_cfg.debug);
+    sv_log("supervisor: init: heartbeat service %s: %s rc %08lx", CTRDK_SV_SERVICE, hb_ok ? "registered" : "FAILED",
+           (unsigned long)sv_hb_result());
 
     Handle notif = 0;
-    if (R_FAILED(srvEnableNotification(&notif))) {
+    Result nr = srvEnableNotification(&notif);
+    sv_log("supervisor: init: srvEnableNotification %08lx", (unsigned long)nr);
+    if (R_FAILED(nr)) {
+        sv_log("supervisor: stop: no notification handle (the process ends, PM sees an exit)");
         return 0;
     }
     Thread t = threadCreate(server_main, NULL, SERVER_STACK, SERVER_PRIO, -2, false);
+    sv_log("supervisor: init: server thread %s", t != NULL ? "created" : "FAILED");
     if (t == NULL) {
+        sv_log("supervisor: stop: threadCreate failed (stack 0x%x)", SERVER_STACK);
         return 0;
+    }
+    {
+        char hl[160];
+        sv_heap_report(hl, sizeof(hl));
+        sv_log("supervisor: init: done, main loop. %s", hl);
     }
     for (;;) {
         Result r = svcWaitSynchronization(notif, 1000000000LL);
@@ -228,6 +268,7 @@ int main(void) {
             continue; /* timeout */
         }
         if (R_FAILED(r)) {
+            sv_log("supervisor: stop: notification wait failed %08lx", (unsigned long)r);
             break;
         }
         u32 id = 0;
@@ -235,6 +276,7 @@ int main(void) {
             continue;
         }
         if (id == 0x100) { /* PM: terminate (shutdown, reboot, or PMAPP_TerminateTitle) */
+            sv_log("supervisor: PM terminate notification");
             break;
         }
     }

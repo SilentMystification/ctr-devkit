@@ -327,13 +327,21 @@ static Result preflight_nand(char* why, size_t n) {
     return 0;
 }
 
+/* One PM call at a time (incident 2026-12-03, ranked cause 2): libctru's pmAppInit/pmAppExit use an unlocked
+ * reference count, so two threads in them can use a handle that is 0 or already closed. Every PMAPP call of this
+ * file runs under this lock, from pmAppInit to pmAppExit. */
+static LightLock s_pm_lock = 1; /* LightLock_Init state */
+#define START_MIN_INTERVAL_S 60 /* at most one PMAPP_LaunchTitle per this time in one process (cause 1: PM busy) */
+static u64 s_last_start_tick;
+
 static Result pm_end(void) {
+    LightLock_Lock(&s_pm_lock);
     Result r = pmAppInit();
-    if (R_FAILED(r)) {
-        return r;
+    if (R_SUCCEEDED(r)) {
+        r = PMAPP_TerminateTitle(CTRDK_SV_TITLE_ID, END_TIMEOUT_NS);
+        pmAppExit();
     }
-    r = PMAPP_TerminateTitle(CTRDK_SV_TITLE_ID, END_TIMEOUT_NS);
-    pmAppExit();
+    LightLock_Unlock(&s_pm_lock);
     return r;
 }
 
@@ -351,9 +359,16 @@ static Result guarded_start(const CtrdkSvStatus* st) {
         record_failure(st->route == CTRDK_SV_ROUTE_SD ? "preflight sd" : "preflight nand", r, why);
         return CTRDK_SV_ERR_PREFLIGHT;
     }
+    LightLock_Lock(&s_pm_lock);
+    u64 now = svcGetSystemTick();
+    if (s_last_start_tick != 0 && now - s_last_start_tick < (u64)START_MIN_INTERVAL_S * SYSCLOCK_ARM11) {
+        LightLock_Unlock(&s_pm_lock);
+        return CTRDK_SV_ERR_BLOCKED; /* a start was asked less than START_MIN_INTERVAL_S ago: no second one */
+    }
+    s_last_start_tick = now;
     char mark[96];
     snprintf(mark, sizeof(mark), "route=%s tick=%llu", st->route == CTRDK_SV_ROUTE_SD ? "sd" : "nand",
-             (unsigned long long)svcGetSystemTick());
+             (unsigned long long)now);
     write_text(CTRDK_SV_PENDING, mark);
     r = pmAppInit();
     if (R_SUCCEEDED(r)) {
@@ -361,6 +376,7 @@ static Result guarded_start(const CtrdkSvStatus* st) {
         pmAppExit();
     }
     remove(CTRDK_SV_PENDING); /* PM answered: loader did not take the console down */
+    LightLock_Unlock(&s_pm_lock);
     if (R_FAILED(r)) {
         record_failure("launch", r, st->route == CTRDK_SV_ROUTE_SD ? "(sd)" : "(nand)");
     }
@@ -503,21 +519,6 @@ static void write_config(uint64_t game, uint16_t port) {
     update_config(game, port ? port : CTRDK_SV_PORT, dir, false); /* keeps an enabled= line, never adds one */
 }
 
-/* Has an opted-in app written enabled=1 (ensure() does)? File read only. */
-static bool config_enabled(void) {
-    FILE* f = fopen(CTRDK_SV_CONFIG, "r");
-    bool on = false;
-    char line[160];
-    while (f != NULL && fgets(line, sizeof(line), f) != NULL) {
-        if (strncmp(line, "enabled=", 8) == 0) {
-            on = strtol(line + 8, NULL, 0) != 0;
-        }
-    }
-    if (f != NULL) {
-        fclose(f);
-    }
-    return on;
-}
 
 static Result nand_install(FILE* f, u8* buf, CtrdkSvResult* out) {
     Result r = amInit();
@@ -601,18 +602,8 @@ int32_t ctrdk_supervisor_install(const char* cia_path, uint64_t game_title_id, u
     }
     write_config(game_title_id, port);
     ctrdk_supervisor_clear_block(); /* a new module: it gets one guarded try */
-    if (!config_enabled()) {
-        return 0; /* installed only: no opt-in written yet, so nothing starts it (ensure() does, for an opted-in app) */
-    }
-    CtrdkSvStatus st;
-    ctrdk_supervisor_status(&st);
-    Result r = guarded_start(&st);
-    if (R_FAILED(r)) {
-        fail(out, r == CTRDK_SV_ERR_PREFLIGHT ? "preflight" : "launch", r);
-        out->reboot_needed = r != CTRDK_SV_ERR_PREFLIGHT;
-        return out->result;
-    }
-    out->started = true;
+    /* Installed only (2026-12-03 start path): install never starts the module. The one start is ensure(), which an
+     * opted-in app calls once, after its first frames. */
     return 0;
 }
 
@@ -719,7 +710,6 @@ static void hb_main(void* arg) {
     (void)arg;
     Handle session = 0;
     u64 next_try = 0; /* ticks; 0 = at once */
-    int looks = 0;
     for (;;) {
         u64 now = svcGetSystemTick();
         if (session == 0 && now >= next_try) {
@@ -729,14 +719,10 @@ static void hb_main(void* arg) {
                 if (R_FAILED(srvGetServiceHandle(&session, CTRDK_SV_SERVICE))) {
                     session = 0;
                 }
-            } else if (looks++ > 0) {
-                /* Not there after the first look: the boot-time ensure() was too early, or the
-                 * supervisor ended (its own update, a fault). Start it (nothing if not installed). */
-                Result er = ctrdk_supervisor_ensure();
-                if (s_installed == 0 || R_FAILED(er)) { /* not installed, blocked or a failed start: do not hit PM every 10 s */
-                    next_try = now + (u64)HB_RETRY_NOT_INSTALLED_S * SYSCLOCK_ARM11;
-                }
             }
+            /* else: only a look (one srv call every HB_RETRY_S): no ensure(), no PM, no AM in this thread. The one
+             * start is the app's own ensure() call after its first frames; a supervisor that ended later is not
+             * started again by a loop (2026-12-03 incident). */
         }
         if (session != 0) {
             uint32_t flags = s_hb_flags;

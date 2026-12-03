@@ -65,6 +65,7 @@ enum {
     CTRDK_SV_CMD_SNAP = 0x108,      /* debugger: thread snapshot of the game */
     CTRDK_SV_CMD_GDB = 0x109,       /* debugger: GDB remote protocol on the socket */
     CTRDK_SV_CMD_AUTOSTART = 0x10A, /* the power-on start switch */
+    CTRDK_SV_CMD_SELFTEST = 0x10B,  /* the module checks itself (no PM call, the game is not touched) */
 };
 
 /* ---- Power-on start (docs/CTR_DEVKIT_PLAN.md "Supervisor: autostart"; default off) ----
@@ -178,8 +179,9 @@ int32_t ctrdk_supervisor_status(CtrdkSvStatus* out);
  * only when CTRDK_SV_CONFIG already has enabled=1; otherwise it only installs, and ensure() starts it. */
 
 /* Installs the supervisor CIA at cia_path (sdmc:/... or romfs:/...), writes CTRDK_SV_CONFIG with
- * game_title_id and port (0 = CTRDK_SV_PORT), clears the boot-safety block, and starts it (guarded,
- * see above) when CTRDK_SV_CONFIG already says enabled=1 (see the opt-in rule). Route SD (default): the CIA's NCCH content is written to CTRDK_SV_SD_CXI; refused
+ * game_title_id and port (0 = CTRDK_SV_PORT) and clears the boot-safety block. It never starts the module
+ * (start path 2026-12-03): the one start is ensure(), called once by an opted-in app after its first frames,
+ * under the PM lock and at most once per 60 s. Route SD (default): the CIA's NCCH content is written to CTRDK_SV_SD_CXI; refused
  * with CTRDK_SV_ERR_LUMA_OPTION (stage "luma-option") when Luma3DS's external-modules option is off.
  * Route NAND (CTRDK_SV_ALLOW_NAND exists): AM installs the CIA to NAND. An older running supervisor
  * is ended first (PM, 3 s), so this is also the update path. The CIA must carry CTRDK_SV_TITLE_ID;
@@ -191,7 +193,8 @@ int32_t ctrdk_supervisor_install(const char* cia_path, uint64_t game_title_id, u
 int32_t ctrdk_supervisor_uninstall(CtrdkSvResult* out);
 
 /* Starts the supervisor when it is installed and not running; does nothing otherwise. For the
- * app's start-up, before anything that can hang (GPU, audio, disc). Cheap when it already runs
+ * app, ONCE, after its first frames (not at boot: PM and NS are busy with the app's own start then;
+ * incident 2026-12-03). Never from a loop or a second thread. Cheap when it already runs
  * (PM returns at once for a running title). When it is installed, it also writes this app's title
  * ID (game=) and working directory (dir=) to CTRDK_SV_CONFIG if they changed, so the supervisor
  * watches the app that started it. Every start is guarded (boot safety above). Returns 0, the PM
@@ -201,7 +204,8 @@ int32_t ctrdk_supervisor_ensure(void);
 /* Once per frame (or less often) from the app's frame loop. It only stores frame and flags
  * (CTRDK_SV_HB_*) and never blocks: a low-priority client thread, made on the first call, sends the
  * latest values to the supervisor's service once per second. Without the supervisor it does
- * nothing but look for the service once every 10 s, and calls ensure() then. When devupdate is
+ * nothing but look for the service once every 10 s; it never calls ensure() or PM (the app calls
+ * ensure() once, after its first frames). When devupdate is
  * linked, the thread adds CTRDK_SV_HB_PAUSED while an update holds the app and CTRDK_SV_HB_RECOVERY
  * in recovery mode. */
 void ctrdk_supervisor_heartbeat(uint32_t frame, uint32_t flags);

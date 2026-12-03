@@ -23,6 +23,7 @@
  *   0x109  gdb [launch] [switches] "gdb rsp" line, then the GDB remote protocol on this socket:
  *                                  attached to the running game, or launched suspended at its entry
  *   0x10A  autostart on|off|status the power-on start switch file (docs: "Supervisor: autostart")
+ *   0x10B  selftest                the module checks itself (network, heap, config, log, SD, service, process list)
  *
  * SPDX-License-Identifier: MIT
  * Copyright (c) the ctr-devkit authors
@@ -364,7 +365,7 @@ static void do_status(int fd, const SvConfig* cfg) {
               cfg->launch_pm ? "pm" : "ns", (unsigned long)cfg->launch_flags, (unsigned long)cfg->terminate_ms,
               cfg->ndm_hold ? 1 : 0, cfg->log_file ? 1 : 0);
     send_line(fd, "status debug=%d snap_on_hang=%d", cfg->debug ? 1 : 0, cfg->snap_on_hang ? 1 : 0);
-    send_line(fd, "status commands=ping,status,terminate,launch,push,files,watch,reboot,exit,title,snap,gdb,autostart");
+    send_line(fd, "status commands=ping,status,terminate,launch,push,files,watch,reboot,exit,title,snap,gdb,autostart,selftest");
     send_line(fd, "done");
 }
 
@@ -885,6 +886,53 @@ static void do_gdb(int fd, const SvConfig* cfg, const char* args) {
     sv_wd_launched(&s_wd, now_ms()); /* a stopped game was not a hang */
 }
 
+/* selftest: what the module can check about itself without touching the game or PM: a line per check,
+ * "selftest <name> ok|FAIL <detail>", then "selftest result=PASS|FAIL". The first thing to run on the console. */
+void sv_heap_report(char* out, size_t n) __attribute__((weak)); /* main.c (the module); not in the app build */
+
+static void do_selftest(int fd, const SvConfig* cfg) {
+    int fails = 0;
+#define CHECK(name, cond, ...)                                                      \
+    do {                                                                            \
+        bool ok_ = (cond);                                                          \
+        fails += !ok_;                                                              \
+        char d_[160];                                                               \
+        snprintf(d_, sizeof(d_), __VA_ARGS__);                                      \
+        send_line(fd, "selftest %s %s %s", name, ok_ ? "ok" : "FAIL", d_);          \
+    } while (0)
+    sv_log("supervisor: selftest start");
+    const char* ver = cfg->version != NULL ? cfg->version : "";
+    CHECK("version", ver[0] != '\0', "%s kind=%s uptime=%u", ver, cfg->kind != NULL ? cfg->kind : "?", uptime_s());
+    struct in_addr ip = {(u32)gethostid()};
+    CHECK("network", ip.s_addr != 0, "soc:U up, ip %s port %u (this answer came over it)", inet_ntoa(ip), (unsigned)cfg->port);
+    if (sv_heap_report != NULL) {
+        char hl[160];
+        sv_heap_report(hl, sizeof(hl));
+        CHECK("heap", strstr(hl, "soc buffer (nil)") == NULL && strstr(hl, "soc buffer 0x0") == NULL, "%s", hl);
+    }
+    CHECK("config", cfg->enabled, "enabled=%d game=%016llx gpureset=%d launch=%s", cfg->enabled ? 1 : 0,
+          (unsigned long long)game_tid(cfg), cfg->gpureset, cfg->launch_pm ? "pm" : "ns");
+    struct stat st;
+    bool have_log = stat(CTRDK_SV_LOG, &st) == 0;
+    CHECK("log", have_log, "%s %lu bytes", CTRDK_SV_LOG, have_log ? (unsigned long)st.st_size : 0ul);
+    FILE* f = fopen(SV_DIR "/selftest.tmp", "w");
+    bool sd_ok = f != NULL && fputs("x", f) >= 0;
+    if (f != NULL) {
+        fclose(f);
+        remove(SV_DIR "/selftest.tmp");
+    }
+    CHECK("sd-write", sd_ok, "%s", SV_DIR);
+    CHECK("heartbeat-service", sv_hb_result() == 0, "%s rc %08lx sessions %lu", CTRDK_SV_SERVICE, (unsigned long)sv_hb_result(),
+          (unsigned long)sv_hb_sessions());
+    uint32_t pid = 0;
+    int gs = sv_game_state(game_tid(cfg), &pid);
+    CHECK("process-list", gs != SV_GAME_UNKNOWN, "game %s pid %lu", state_text(gs), (unsigned long)pid);
+    send_line(fd, "selftest result=%s", fails == 0 ? "PASS" : "FAIL");
+    sv_log("supervisor: selftest %s (%d failed)", fails == 0 ? "PASS" : "FAIL", fails);
+#undef CHECK
+    send_line(fd, "done");
+}
+
 static void do_autostart(int fd, const char* args) {
     char why[200];
     int on = sv_has_word(args, "on") ? 1 : sv_has_word(args, "off") ? 0 : -1;
@@ -986,6 +1034,7 @@ static void handle_client(int fd, SvConfig* cfg) {
     case CTRDK_SV_CMD_SNAP: do_snap(fd, cfg, args); break;
     case CTRDK_SV_CMD_GDB: do_gdb(fd, cfg, args); break;
     case CTRDK_SV_CMD_AUTOSTART: do_autostart(fd, args); break;
+    case CTRDK_SV_CMD_SELFTEST: do_selftest(fd, cfg); break;
     case CTRDK_SV_CMD_EXIT:
         send_line(fd, "exiting");
         send_line(fd, "done");

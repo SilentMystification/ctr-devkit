@@ -17,7 +17,7 @@
                  | exit | self-update SUPERVISOR.CIA   [--sv-port 5051]
     devupdate.py loop manifest.json [--run NAME]      the unattended runner (supervisor first, 5050 fallback)
     devupdate.py luma-dumps [--sv] [--elf E --process NAME] [--parse FILE...]   Luma3DS exception dumps
-    devupdate.py supervisor title TID [SWITCHES] | autostart on|off|status | check MODULE.cia
+    devupdate.py supervisor title TID [SWITCHES] | autostart on|off|status | selftest | check MODULE.cia
     devupdate.py debug snap [--stack N] | snaps | symbolize FILE... | gdb [--hang|--crash] [--launch]
                  [--read SYM[:N]] [--break 'LOC [if COND]'] [--script F] [--interactive] | pipe | serve
                  (the supervisor's debugger; --elf E or --build N picks the ELF from --elf-dir build/elfs)
@@ -81,7 +81,8 @@ VERSION = 1
 CMD = {"ping": 1, "push": 2, "restart": 3, "report": 4, "launch": 5, "files": 6, "queue": 7, "set": 8, "reboot": 9,
        # 0x100 and up: the supervisor's own commands (libs/ctr-devkit/supervisor/, include/ctrdk/supervisor.h)
        "sv_status": 0x101, "sv_terminate": 0x102, "sv_launch": 0x103, "sv_watch": 0x104, "sv_reboot": 0x105,
-       "sv_exit": 0x106, "sv_title": 0x107, "sv_snap": 0x108, "sv_gdb": 0x109, "sv_autostart": 0x10A}
+       "sv_exit": 0x106, "sv_title": 0x107, "sv_snap": 0x108, "sv_gdb": 0x109, "sv_autostart": 0x10A,
+       "sv_selftest": 0x10B}
 SV_TITLE_ID = 0x0004013000FD8A02  # CTRDK_SV_TITLE_ID: a push of this title is the supervisor's self-update
 SV_PORT = 5051
 FLAG_RELAUNCH, FLAG_LAUNCH, FLAG_VERSION, FLAG_STAGE = 1, 2, 4, 8
@@ -1624,6 +1625,11 @@ def cmd_supervisor(args):
             if word not in ("on", "off", "status"):
                 raise SystemExit("devupdate: supervisor autostart on|off|status")
             last, lines = sv_request(args, "sv_autostart", word)
+        elif act == "selftest":
+            last, lines = sv_request(args, "sv_selftest", "")
+            if any(" FAIL " in l or l.endswith("result=FAIL") for l in lines):
+                print("devupdate: supervisor selftest: a check failed")
+                return 1
         elif act == "check":
             if len(rest) != 1:
                 raise SystemExit("devupdate: supervisor check <module.cia|.cxi>")
@@ -2075,7 +2081,7 @@ def cmd_selftest(args):
 
     # The supervisor's requests through the same decoder: command numbers and argument text.
     print("devupdate selftest: supervisor requests (proto.c, host build)")
-    for name, argtext in (("ping", ""), ("reboot", ""), ("sv_status", ""), ("sv_terminate", "gpureset=1"), ("sv_launch", "map=gor_01 wdog=9"),
+    for name, argtext in (("ping", ""), ("reboot", ""), ("sv_status", ""), ("sv_selftest", ""), ("sv_terminate", "gpureset=1"), ("sv_launch", "map=gor_01 wdog=9"),
                           ("sv_watch", "45"), ("sv_reboot", "dry"), ("sv_exit", ""), ("files", "get @sv/supervisor.log")):
         a = argtext.encode()
         pkt = header(name, args=a) + a
@@ -2561,7 +2567,7 @@ def main():
     sv_port_default = int(os.environ.get("CTRDK_SV_PORT", SV_PORT))
     p = sub.add_parser("supervisor", help="the supervisor system module on --sv-port (5051)")
     p.add_argument("action", choices=["ping", "status", "terminate", "launch", "push", "files", "log", "watch",
-                                      "reboot", "exit", "self-update", "title", "autostart", "check"])
+                                      "reboot", "exit", "self-update", "title", "autostart", "selftest", "check"])
     p.add_argument("rest", nargs="*", help="launch: switches; push/self-update: the CIA; files: get|ls PATH; watch: N")
     p.add_argument("--switches", default="", help="push, launch: the switches for the launch")
     p.add_argument("--gpureset", type=int, choices=[0, 1, 2], help="terminate: the GPU reset level for this call")
