@@ -12,6 +12,7 @@
 
 typedef struct {
     uint16_t port;
+    bool enabled;             /* enabled=1: an opted-in game wrote it (client ensure()); without it the module ends at once */
     uint64_t game_title_id;   /* the title it watches (0 = none) */
     char token[32];
     char dir[96];             /* the app's folder, read-only through `files` ("" = none) */

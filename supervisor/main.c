@@ -108,16 +108,38 @@ static void server_main(void* arg) {
     (void)arg;
     sv_guard_thread(1);
     void* soc_buf = memalign(0x1000, SOC_SIZE);
-    /* soc:U is registered by the socket module; at boot it may come late. */
+    if (soc_buf == NULL) {
+        sv_log("supervisor: no memory for the soc:U context (%d bytes, heap %d): the network never starts", SOC_SIZE, HEAP_SIZE);
+    }
+    /* soc:U is registered by the socket module; at boot it may come late. A silent retry loop hid the failure
+     * on the real console (port never opened): log each new reason, then one line per 30 s while it repeats. */
+    int tries = 0;
+    int last_why = -1;
     for (;;) {
         if (s_quit) {
             return;
         }
         bool reg = false;
-        if (soc_buf != NULL && R_SUCCEEDED(srvIsServiceRegistered(&reg, "soc:U")) && reg &&
-            R_SUCCEEDED(socInit(soc_buf, SOC_SIZE))) {
+        Result rr = 0, rs = 0;
+        int why = 0; /* 1 no buffer, 2 srv lookup failed, 3 soc:U not registered, 4 socInit failed */
+        if (soc_buf == NULL) {
+            why = 1;
+        } else if (R_FAILED(rr = srvIsServiceRegistered(&reg, "soc:U"))) {
+            why = 2;
+        } else if (!reg) {
+            why = 3;
+        } else if (R_SUCCEEDED(rs = socInit(soc_buf, SOC_SIZE))) {
             break;
+        } else {
+            why = 4;
         }
+        if (why != last_why || tries % 30 == 0) {
+            sv_log("supervisor: no network yet (try %d): %s rc %08lx", tries,
+                   why == 1 ? "no buffer" : why == 2 ? "srv lookup of soc:U failed" : why == 3 ? "soc:U not registered" : "socInit failed",
+                   (unsigned long)(why == 4 ? rs : rr));
+            last_why = why;
+        }
+        tries++;
         svcSleepThread(1000000000LL);
     }
     sv_log("supervisor %s up", s_cfg.version);
@@ -151,18 +173,34 @@ static bool boot_escape(void) {
     return held;
 }
 
+static bool file_exists_sv(const char* path) {
+    FILE* f = fopen(path, "r");
+    if (f == NULL) {
+        return false;
+    }
+    fclose(f);
+    return true;
+}
+
 int main(void) {
     sv_server_init_clock();
     sv_guard_thread(0);
+    /* Opt-in (docs/CTR_DEVKIT_PLAN.md "Supervisor: boot safety"): only a game that wants the supervisor writes
+     * enabled=1 to the configuration (ctrdk_supervisor_ensure). Without it, or with the kill switch, end now,
+     * before any service (soc, hid, ctrdk:sv, pm), any thread or any log: the only things done are srv, fs
+     * and one read of the configuration, which __appInit and this check need. */
+    s_cfg.kind = "sysmodule";
+    s_cfg.version = CTRDK_BUILD_STAMP;
+    sv_config_defaults(&s_cfg);
+    sv_config_load(&s_cfg, true);
+    if (!s_cfg.enabled || file_exists_sv(CTRDK_SV_KILL)) {
+        return 0;
+    }
     if (boot_escape()) {
         return 0; /* nothing started yet: no log, no network, no service */
     }
     /* No service request may wait for a free session (pm:app has 4 system-wide): a full port fails at once. */
     srvSetBlockingPolicy(true);
-    s_cfg.kind = "sysmodule";
-    s_cfg.version = CTRDK_BUILD_STAMP;
-    sv_config_defaults(&s_cfg);
-    sv_config_load(&s_cfg, true);
     sv_log_enable_file(s_cfg.log_file);
     sv_log("supervisor %s start: game %016llx dir %s watch %lu gpureset %d launch %s ndm_hold %d", s_cfg.version,
            (unsigned long long)s_cfg.game_title_id, s_cfg.dir[0] ? s_cfg.dir : "none", (unsigned long)s_cfg.watch_s,

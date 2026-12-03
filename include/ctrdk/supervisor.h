@@ -25,6 +25,10 @@ extern "C" {
 #define CTRDK_SV_PORT 5051
 /* Configuration, read at the supervisor's start and again before each request (port= only at the
  * start). Lines "key=value":
+ *   enabled=1         REQUIRED: written by ensure() only, i.e. only by an app that opted in. Without it
+ *                     the module ends at once at start (before any service or thread: zero load), so a
+ *                     module that is installed but not wanted does nothing. install() never writes it;
+ *                     uninstall() removes the file.
  *   port=N            TCP port (default 5051)
  *   game=<16 hex>     the watched title (written by ensure() and install())
  *   dir=<path>        the app's own folder, served read-only by `files` (written by ensure(): the
@@ -169,9 +173,13 @@ typedef struct {
 /* Where it stands. Never blocks for long (AM and the process list only). */
 int32_t ctrdk_supervisor_status(CtrdkSvStatus* out);
 
+/* (Opt-in rule) An app that does not want the supervisor must call none of: ensure(), heartbeat(), status(),
+ * autostart() or snapshot(): they open pm:app, am:net, srv lookups or a thread. install() starts the module
+ * only when CTRDK_SV_CONFIG already has enabled=1; otherwise it only installs, and ensure() starts it. */
+
 /* Installs the supervisor CIA at cia_path (sdmc:/... or romfs:/...), writes CTRDK_SV_CONFIG with
  * game_title_id and port (0 = CTRDK_SV_PORT), clears the boot-safety block, and starts it (guarded,
- * see above). Route SD (default): the CIA's NCCH content is written to CTRDK_SV_SD_CXI; refused
+ * see above) when CTRDK_SV_CONFIG already says enabled=1 (see the opt-in rule). Route SD (default): the CIA's NCCH content is written to CTRDK_SV_SD_CXI; refused
  * with CTRDK_SV_ERR_LUMA_OPTION (stage "luma-option") when Luma3DS's external-modules option is off.
  * Route NAND (CTRDK_SV_ALLOW_NAND exists): AM installs the CIA to NAND. An older running supervisor
  * is ended first (PM, 3 s), so this is also the update path. The CIA must carry CTRDK_SV_TITLE_ID;

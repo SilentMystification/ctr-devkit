@@ -132,7 +132,9 @@ void sv_config_load(SvConfig* cfg, bool with_port) {
         }
         *v++ = '\0';
         long x = strtol(v, NULL, 0);
-        if (strcmp(line, "port") == 0) {
+        if (strcmp(line, "enabled") == 0) {
+            cfg->enabled = x != 0;
+        } else if (strcmp(line, "port") == 0) {
             if (with_port && x > 0 && x < 65536) {
                 cfg->port = (uint16_t)x;
             }

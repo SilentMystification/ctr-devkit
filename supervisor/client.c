@@ -452,7 +452,7 @@ static void own_dir(char* out, size_t n) {
 
 /* Rewrites CTRDK_SV_CONFIG with game= (and port= when port is not 0, dir= when dir is not "")
  * first and every other line kept. Writes only when the text changes. */
-static void update_config(uint64_t game, uint16_t port, const char* dir) {
+static void update_config(uint64_t game, uint16_t port, const char* dir, bool enable) {
     static char old[CFG_MAX], out[CFG_MAX + 256];
     size_t n = 0;
     FILE* f = fopen(CTRDK_SV_CONFIG, "r");
@@ -461,7 +461,11 @@ static void update_config(uint64_t game, uint16_t port, const char* dir) {
         fclose(f);
     }
     old[n] = '\0';
-    size_t o = (size_t)snprintf(out, sizeof(out), "game=%016llx\n", (unsigned long long)game);
+    size_t o = 0;
+    if (enable) {
+        o += (size_t)snprintf(out, sizeof(out), "enabled=1\n"); /* the opt-in: the module ends at once without it */
+    }
+    o += (size_t)snprintf(out + o, sizeof(out) - o, "game=%016llx\n", (unsigned long long)game);
     if (port != 0) {
         o += (size_t)snprintf(out + o, sizeof(out) - o, "port=%u\n", (unsigned)port);
     }
@@ -471,7 +475,7 @@ static void update_config(uint64_t game, uint16_t port, const char* dir) {
     for (char* line = old; *line != '\0';) {
         char* end = strchr(line, '\n');
         size_t len = end != NULL ? (size_t)(end - line) : strlen(line);
-        bool drop = len == 0 || strncmp(line, "game=", 5) == 0 || (port != 0 && strncmp(line, "port=", 5) == 0) ||
+        bool drop = len == 0 || strncmp(line, "game=", 5) == 0 || (enable && strncmp(line, "enabled=", 8) == 0) || (port != 0 && strncmp(line, "port=", 5) == 0) ||
                     (dir[0] != '\0' && strncmp(line, "dir=", 4) == 0);
         if (!drop && o + len + 2 < sizeof(out)) {
             memcpy(out + o, line, len);
@@ -496,7 +500,23 @@ static void update_config(uint64_t game, uint16_t port, const char* dir) {
 static void write_config(uint64_t game, uint16_t port) {
     char dir[128];
     own_dir(dir, sizeof(dir));
-    update_config(game, port ? port : CTRDK_SV_PORT, dir);
+    update_config(game, port ? port : CTRDK_SV_PORT, dir, false); /* keeps an enabled= line, never adds one */
+}
+
+/* Has an opted-in app written enabled=1 (ensure() does)? File read only. */
+static bool config_enabled(void) {
+    FILE* f = fopen(CTRDK_SV_CONFIG, "r");
+    bool on = false;
+    char line[160];
+    while (f != NULL && fgets(line, sizeof(line), f) != NULL) {
+        if (strncmp(line, "enabled=", 8) == 0) {
+            on = strtol(line + 8, NULL, 0) != 0;
+        }
+    }
+    if (f != NULL) {
+        fclose(f);
+    }
+    return on;
 }
 
 static Result nand_install(FILE* f, u8* buf, CtrdkSvResult* out) {
@@ -581,6 +601,9 @@ int32_t ctrdk_supervisor_install(const char* cia_path, uint64_t game_title_id, u
     }
     write_config(game_title_id, port);
     ctrdk_supervisor_clear_block(); /* a new module: it gets one guarded try */
+    if (!config_enabled()) {
+        return 0; /* installed only: no opt-in written yet, so nothing starts it (ensure() does, for an opted-in app) */
+    }
     CtrdkSvStatus st;
     ctrdk_supervisor_status(&st);
     Result r = guarded_start(&st);
@@ -627,7 +650,7 @@ int32_t ctrdk_supervisor_ensure(void) {
     if (me != 0 && me != CTRDK_SV_TITLE_ID) {
         char dir[128];
         own_dir(dir, sizeof(dir));
-        update_config(me, 0, dir);
+        update_config(me, 0, dir, true);
     }
     if (st.running_known && st.running) {
         return 0;
@@ -709,8 +732,8 @@ static void hb_main(void* arg) {
             } else if (looks++ > 0) {
                 /* Not there after the first look: the boot-time ensure() was too early, or the
                  * supervisor ended (its own update, a fault). Start it (nothing if not installed). */
-                ctrdk_supervisor_ensure();
-                if (s_installed == 0) {
+                Result er = ctrdk_supervisor_ensure();
+                if (s_installed == 0 || R_FAILED(er)) { /* not installed, blocked or a failed start: do not hit PM every 10 s */
                     next_try = now + (u64)HB_RETRY_NOT_INSTALLED_S * SYSCLOCK_ARM11;
                 }
             }
