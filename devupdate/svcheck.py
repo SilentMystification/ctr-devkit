@@ -90,6 +90,10 @@ def check(data, title=None):
     if (pid >> 32) == 0x00040130:
         res.append(((pid & 0xFF) == 0x02, f"system-module title low byte {pid & 0xFF:02x} (PM panics unless 02, F4)"))
     res.append((bool(flags[7] & 4), f"NCCH flags {flags.hex()}: NoCrypto {'set' if flags[7] & 4 else 'NOT set'}"))
+    # ARM11 local caps at ExHeader 0x200: byte 0xF is the main thread's priority. makerom adds 32 to the rsf value;
+    # above 63 the main thread never runs while PM reports the process as running (2026-12-03, port 5051).
+    prio = exh[0x20F]
+    res.append((prio <= 63, f"main thread priority {prio} (must be 0-63; rsf value + 32)"))
     unit = 0x200 << flags[6]
     exefs, exefs_size = struct.unpack_from("<II", n, 0x1A0)
     exefs *= unit

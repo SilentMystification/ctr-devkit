@@ -29,7 +29,7 @@ AccessControlInfo:
   IdealProcessor                : 1
   AffinityMask                  : 2
   # Below the system services (pm 20, rosalina 25, most modules 0x18-0x30).
-  Priority                      : 48
+  Priority                      : 16  # makerom adds 32: the main thread runs at 48 (0x30). 48 here gave 80, outside 0-63: the thread never ran (2026-12-03, port 5051)
 
   DisableDebug                  : false
   EnableForceDebug              : false
