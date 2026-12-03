@@ -74,7 +74,18 @@ __asm__(".text\n.arm\n.align 2\n.global sv_svcControlMemoryEx\n.type sv_svcContr
 static Result s_init_srv, s_init_fs;
 static int s_init_srv_tries;
 
+/* Progress without any service: the main thread's priority is 0x30 + step (the exheader priority 48 is step 0).
+ * A client reads it with svcOpenThread + svcGetThreadPriority (ctrdk_supervisor_probe), so a module that stops
+ * before the SD card or the log works still shows where. Steps: 1 appInit, 2 srv, 3 fs, 4 sdmc, 5 main, 6 config
+ * read, 7 enabled, 8 soc buffer, 9 threads, 10 main loop. */
+void sv_prog(int step) {
+    if (step >= 0 && step <= 15) {
+        svcSetThreadPriority(CUR_THREAD_HANDLE, 0x30 + step);
+    }
+}
+
 void __appInit(void) {
+    sv_prog(1);
     /* srv may not be up yet at boot; 0xD88007FA is "named port not registered" (svcConnectToPort: srv: is not up yet),
      * retried like Luma's own modules. */
     Result r = 0;
@@ -90,11 +101,14 @@ void __appInit(void) {
     if (R_FAILED(r)) {
         svcExitProcess();
     }
+    sv_prog(2);
     s_init_fs = fsInit();
     if (R_FAILED(s_init_fs)) {
         svcExitProcess();
     }
+    sv_prog(3);
     archiveMountSdmc();
+    sv_prog(4);
 }
 
 void __appExit(void) {
@@ -205,6 +219,7 @@ static void server_main(void* arg) {
             }
             why = 4;
         }
+        sv_prog(why); /* server thread priority 0x30 + why: 1 no buffer, 2 srv lookup, 3 not registered, 4 socInit */
         if (why != last_why || rs != last_rc || tries % 30 == 0) {
             Result code = why == 4 ? rs : rr;
             sv_log("supervisor: no network yet (try %d): %s rc %08lx", tries, soc_why_text(why, code), (unsigned long)code);
@@ -217,6 +232,7 @@ static void server_main(void* arg) {
     }
     sv_log("supervisor %s up: network ready, entering the server loop", s_cfg.version);
     sv_stage("server loop (network ready)");
+    sv_prog(11); /* server thread: network ready, serving */
     sv_serve(&s_cfg, &s_quit);
 }
 
@@ -257,6 +273,7 @@ static bool file_exists_sv(const char* path) {
 }
 
 int main(void) {
+    sv_prog(5);
     sv_server_init_clock();
     sv_guard_thread(0);
     /* Opt-in (docs/CTR_DEVKIT_PLAN.md "Supervisor: boot safety"): only a game that wants the supervisor writes
@@ -273,6 +290,7 @@ int main(void) {
         svcSleepThread(100000000LL);
         cr = sv_config_load(&s_cfg, true);
     }
+    sv_prog(6);
     if (cr == SV_CONFIG_ERROR) {
         sv_stage("main: config read failed after %d tries (SD error), ending", CONFIG_TRIES);
         return 0;
@@ -280,6 +298,7 @@ int main(void) {
     if (cr == SV_CONFIG_ABSENT || !s_cfg.enabled || file_exists_sv(CTRDK_SV_KILL)) {
         return 0;
     }
+    sv_prog(7);
     sv_stage("main: config read, enabled=1, no kill switch");
     if (boot_escape()) {
         sv_stage("main: boot escape (L+R or noautostart), ending");
@@ -294,6 +313,7 @@ int main(void) {
     sv_log("supervisor: init: srvInit %08lx after %d tries, fsInit %08lx, SD mounted, config enabled=%d",
            (unsigned long)s_init_srv, s_init_srv_tries, (unsigned long)s_init_fs, s_cfg.enabled ? 1 : 0);
     soc_alloc();
+    sv_prog(8);
     sv_stage("soc buffer %p rc %08lx via %d", s_soc_buf, (unsigned long)s_soc_rc, s_soc_how);
     {
         char hl[160];
@@ -323,6 +343,7 @@ int main(void) {
     Thread t = threadCreate(server_main, NULL, SERVER_STACK, SERVER_PRIO, -2, false);
     sv_log("supervisor: init: server thread %s", t != NULL ? "created" : "FAILED");
     sv_stage("server thread %s", t != NULL ? "created" : "FAILED");
+    sv_prog(9);
     if (t == NULL) {
         sv_log("supervisor: stop: threadCreate failed (stack 0x%x)", SERVER_STACK);
         return 0;
@@ -333,6 +354,7 @@ int main(void) {
         sv_log("supervisor: init: done, main loop. %s", hl);
         sv_stage("main loop");
     }
+    sv_prog(10);
     for (;;) {
         Result r = svcWaitSynchronization(notif, 1000000000LL);
         if (sv_exit_requested) {
