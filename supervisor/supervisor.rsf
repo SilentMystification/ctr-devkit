@@ -46,8 +46,10 @@ AccessControlInfo:
   CoreVersion                   : 2
   DescVersion                   : 2
 
-  # System region, where Rosalina puts its own soc:U context (minisoc.c, MEMOP_REGION_SYSTEM).
-  MemoryType                    : System
+  # Base, like every Luma3DS sysmodule (pm, sm, loader, rosalina); PM's resource table is made for it. The process
+  # heap (0x31000 bytes) comes from the Base region; the soc:U context (0x60000) is allocated from the SYSTEM region
+  # at run time through Luma's SVC 0xA2, as Rosalina's minisoc.c does. The linear heap is 0 (main.c).
+  MemoryType                    : Base
   HandleTableSize               : 0x80
 
   SystemCallAccess:

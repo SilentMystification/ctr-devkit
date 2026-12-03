@@ -5,7 +5,8 @@
  * Command 2 (0x00020002: the caller's process ID by IPC_Desc_CurProcessId): a thread snapshot of the
  * caller (dbg.c, saved under sdmc:/3ds/ctrdk/snap/). Reply 0x0002xx00: result, the snap file number,
  * the thread count, then (tid, pc, lr, sp) for up to SNAP_BRIEF threads. Off with debug=0.
- * Anything else: 0x00000040 with 0xD900182F (invalid command).
+ * Command 3 (0x00030000): the last stage text (sv_stage): result, length, text.
+* Anything else: 0x00000040 with 0xD900182F (invalid command).
  *
  * The thread does nothing but copy two words and reply, so a client never waits on it for more
  * than a context switch. It never calls into the app.
@@ -66,6 +67,16 @@ static void handle_command(void) {
     u32* c = getThreadCommandBuffer();
     if (c[0] == IPC_MakeHeader(2, 0, 2) && c[1] == IPC_Desc_CurProcessId()) {
         snapshot_caller(c);
+        return;
+    }
+    if (c[0] == IPC_MakeHeader(3, 0, 0)) { /* the last stage (sv_stage): text, up to 160 bytes */
+        char t[161];
+        sv_stage_last(t, sizeof(t));
+        u32 len = (u32)strlen(t);
+        c[0] = IPC_MakeHeader(3, 2 + (len + 3) / 4, 0);
+        c[1] = 0;
+        c[2] = len;
+        memcpy(&c[3], t, len);
         return;
     }
     if (c[0] == IPC_MakeHeader(1, 2, 0)) {

@@ -32,8 +32,10 @@ typedef struct {
 
 /* The defaults (port, watch off, 2 relaunches, 3 s, gpureset 2, NS, flags 1, no NDM hold, log on). */
 void sv_config_defaults(SvConfig* cfg);
-/* Reads CTRDK_SV_CONFIG over the values already in cfg (port= only when with_port). */
-void sv_config_load(SvConfig* cfg, bool with_port);
+/* Reads CTRDK_SV_CONFIG over the values already in cfg (port= only when with_port).
+ * Returns SV_CONFIG_OK, SV_CONFIG_ABSENT (no such file) or SV_CONFIG_ERROR (open or read failed: an unreliable SD). */
+enum { SV_CONFIG_OK = 0, SV_CONFIG_ABSENT = 1, SV_CONFIG_ERROR = -1 };
+int sv_config_load(SvConfig* cfg, bool with_port);
 
 /* The server loop: accepts one client at a time and answers it, and runs the watchdog between
  * requests. Returns when *quit is set (checked at least every 0.5 s) or after the exit command
@@ -48,6 +50,10 @@ void sv_server_init_clock(void);
 extern void (*sv_log_hook)(const char* line);
 void sv_log_enable_file(bool on);
 void sv_log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+/* The stage file CTRDK_SV_STAGE: one step per call ("step: result"), written, flushed and synced at once. */
+void sv_stage(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+/* The last step as one line ("N [uptime] text"; "none" before the first). */
+void sv_stage_last(char* out, size_t n);
 
 /* The fault guard of thread slot i (0 main, 1 server, 2 heartbeat, 3 GPU reset): an exception
  * handler that ends the process. A no-op in the app build. */

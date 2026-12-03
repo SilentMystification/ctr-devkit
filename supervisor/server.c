@@ -101,6 +101,60 @@ void sv_log(const char* fmt, ...) {
     LightLock_Unlock(&s_log_lock);
 }
 
+/* ---- Stage file (2026-12-03: the log was never readable after a silent stop) ----
+ *
+ * sv_stage() overwrites CTRDK_SV_STAGE with the last STAGE_KEEP steps ("step: result"), flushed and
+ * synced and closed each time, so the file shows where the module stopped even when the append log
+ * could not be written. The last step is also kept in memory (ctrdk:sv command 3, `status`, selftest). */
+#define STAGE_KEEP 8
+#define STAGE_LEN 120
+static char s_stage[STAGE_KEEP][STAGE_LEN];
+static unsigned s_stage_n;     /* steps so far */
+static unsigned s_stage_fail;  /* file writes that failed */
+static LightLock s_stage_lock = 1;
+
+void sv_stage(const char* fmt, ...) {
+    char line[STAGE_LEN - 12];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    LightLock_Lock(&s_stage_lock);
+    snprintf(s_stage[s_stage_n % STAGE_KEEP], STAGE_LEN, "[%u] %s", uptime_s(), line);
+    s_stage_n++;
+    FILE* f = fopen(CTRDK_SV_STAGE, "w");
+    if (f == NULL) {
+        mkdir("sdmc:/3ds", 0777);
+        mkdir(SV_DIR, 0777);
+        f = fopen(CTRDK_SV_STAGE, "w");
+    }
+    bool ok = false;
+    if (f != NULL) {
+        unsigned first = s_stage_n > STAGE_KEEP ? s_stage_n - STAGE_KEEP : 0;
+        ok = true;
+        for (unsigned i = first; i < s_stage_n; i++) {
+            ok = ok && fprintf(f, "%u %s\n", i + 1, s_stage[i % STAGE_KEEP]) > 0;
+        }
+        ok = fflush(f) == 0 && ok;
+        fsync(fileno(f));
+        ok = fclose(f) == 0 && ok; /* FSFILE_Close commits it */
+    }
+    if (!ok) {
+        s_stage_fail++;
+    }
+    LightLock_Unlock(&s_stage_lock);
+}
+
+void sv_stage_last(char* out, size_t n) {
+    LightLock_Lock(&s_stage_lock);
+    if (s_stage_n == 0) {
+        snprintf(out, n, "none");
+    } else {
+        snprintf(out, n, "%u %s%s", s_stage_n, s_stage[(s_stage_n - 1) % STAGE_KEEP], s_stage_fail ? " (file write failed)" : "");
+    }
+    LightLock_Unlock(&s_stage_lock);
+}
+
 /* ---- Configuration ---- */
 
 void sv_config_defaults(SvConfig* cfg) {
@@ -119,10 +173,11 @@ void sv_config_defaults(SvConfig* cfg) {
     cfg->snap_on_hang = true;
 }
 
-void sv_config_load(SvConfig* cfg, bool with_port) {
+int sv_config_load(SvConfig* cfg, bool with_port) {
+    errno = 0;
     FILE* f = fopen(CTRDK_SV_CONFIG, "r");
     if (f == NULL) {
-        return;
+        return errno == ENOENT ? SV_CONFIG_ABSENT : SV_CONFIG_ERROR;
     }
     char line[160];
     while (fgets(line, sizeof(line), f) != NULL) {
@@ -169,7 +224,9 @@ void sv_config_load(SvConfig* cfg, bool with_port) {
             cfg->snap_on_hang = x != 0;
         }
     }
+    bool bad = ferror(f) != 0;
     fclose(f);
+    return bad ? SV_CONFIG_ERROR : SV_CONFIG_OK;
 }
 
 /* ---- Socket helpers ---- */
@@ -365,6 +422,11 @@ static void do_status(int fd, const SvConfig* cfg) {
               cfg->launch_pm ? "pm" : "ns", (unsigned long)cfg->launch_flags, (unsigned long)cfg->terminate_ms,
               cfg->ndm_hold ? 1 : 0, cfg->log_file ? 1 : 0);
     send_line(fd, "status debug=%d snap_on_hang=%d", cfg->debug ? 1 : 0, cfg->snap_on_hang ? 1 : 0);
+    {
+        char sl[STAGE_LEN + 32];
+        sv_stage_last(sl, sizeof(sl));
+        send_line(fd, "status stage=%s", sl);
+    }
     send_line(fd, "status commands=ping,status,terminate,launch,push,files,watch,reboot,exit,title,snap,gdb,autostart,selftest");
     send_line(fd, "done");
 }
@@ -922,6 +984,11 @@ static void do_selftest(int fd, const SvConfig* cfg) {
         remove(SV_DIR "/selftest.tmp");
     }
     CHECK("sd-write", sd_ok, "%s", SV_DIR);
+    {
+        char sl[STAGE_LEN + 32];
+        sv_stage_last(sl, sizeof(sl));
+        CHECK("stage", s_stage_fail == 0, "%.110s (file write failures %u)", sl, s_stage_fail);
+    }
     CHECK("heartbeat-service", sv_hb_result() == 0, "%s rc %08lx sessions %lu", CTRDK_SV_SERVICE, (unsigned long)sv_hb_result(),
           (unsigned long)sv_hb_sessions());
     uint32_t pid = 0;

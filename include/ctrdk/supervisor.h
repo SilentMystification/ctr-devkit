@@ -45,7 +45,11 @@ extern "C" {
  *   log=0|1           append to CTRDK_SV_LOG (default 1) */
 #define CTRDK_SV_CONFIG "sdmc:/3ds/ctrdk/supervisor.cfg"
 #define CTRDK_SV_LOG "sdmc:/3ds/ctrdk/supervisor.log"
-/* The heartbeat service (one IPC port; the supervisor registers it). */
+/* The stage file: the module overwrites it at each start-up step ("step: result", the last 8 steps,
+ * flushed and synced), so a silent stop is readable even when CTRDK_SV_LOG could not be written. */
+#define CTRDK_SV_STAGE "sdmc:/3ds/ctrdk/sv_stage.txt"
+/* The heartbeat service (one IPC port; the supervisor registers it). Command 3 (header 0x00030000)
+ * answers the last stage: word 1 result, word 2 text length, then the text in words. */
 #define CTRDK_SV_SERVICE "ctrdk:sv"
 
 /* Commands. 1 (ping), 2 (push) and 6 (files) have devupdate's numbers and wire format; the
@@ -106,6 +110,10 @@ typedef struct {
  * returns the thread count (>= 0), or a negative result (no supervisor, attach failed). snap_index
  * gets NNN. */
 int32_t ctrdk_supervisor_snapshot(CtrdkSvThread* out, int max, uint32_t* snap_index);
+
+/* The module's last stage line through ctrdk:sv command 3 (no PM, no network). Returns 0 or a negative
+ * or libctru result (-1: the service is not registered). */
+int32_t ctrdk_supervisor_stage(char* out, size_t n);
 
 /* Heartbeat flags. */
 #define CTRDK_SV_HB_PAUSED 1u   /* a menu or an update holds the game loop (never "hung") */

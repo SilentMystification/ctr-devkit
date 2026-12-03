@@ -370,13 +370,31 @@ static Result guarded_start(const CtrdkSvStatus* st) {
     snprintf(mark, sizeof(mark), "route=%s tick=%llu", st->route == CTRDK_SV_ROUTE_SD ? "sd" : "nand",
              (unsigned long long)now);
     write_text(CTRDK_SV_PENDING, mark);
+    /* Read-back (the SD card is unreliable): a marker that is not on the card would not protect the next start,
+     * so without it nothing is started. */
+    char back[96];
+    first_line(CTRDK_SV_PENDING, back, sizeof(back));
+    if (strcmp(back, mark) != 0) {
+        remove(CTRDK_SV_PENDING);
+        LightLock_Unlock(&s_pm_lock);
+        record_failure("pending marker", (Result)CTRDK_SV_ERR_BLOCKED, "written marker not read back, module not started");
+        return CTRDK_SV_ERR_BLOCKED;
+    }
     r = pmAppInit();
     if (R_SUCCEEDED(r)) {
         r = PMAPP_LaunchTitle(&s_prog, 0); /* no flags: not an application, not tied to the caller */
         pmAppExit();
     }
-    remove(CTRDK_SV_PENDING); /* PM answered: loader did not take the console down */
+    /* PM answered: loader did not take the console down. A marker that stays (remove failed) only blocks the
+     * next start, which is the safe side; retry the remove, and say so. */
+    for (int i = 0; i < 3 && remove(CTRDK_SV_PENDING) != 0 && file_exists(CTRDK_SV_PENDING); i++) {
+        svcSleepThread(50000000LL);
+    }
+    bool marker_left = file_exists(CTRDK_SV_PENDING);
     LightLock_Unlock(&s_pm_lock);
+    if (marker_left) {
+        record_failure("pending marker", 0, "could not be removed after the start (next starts stay blocked until clear_block)");
+    }
     if (R_FAILED(r)) {
         record_failure("launch", r, st->route == CTRDK_SV_ROUTE_SD ? "(sd)" : "(nand)");
     }
@@ -688,6 +706,41 @@ int32_t ctrdk_supervisor_snapshot(CtrdkSvThread* out, int max, uint32_t* snap_in
     }
     svcCloseHandle(h);
     return R_FAILED(r) ? r : n;
+}
+
+int32_t ctrdk_supervisor_stage(char* out, size_t n) {
+    if (n == 0) {
+        return -2;
+    }
+    out[0] = '\0';
+    Handle h = 0;
+    bool reg = false;
+    if (R_FAILED(srvIsServiceRegistered(&reg, CTRDK_SV_SERVICE)) || !reg) {
+        return -1;
+    }
+    Result r = srvGetServiceHandle(&h, CTRDK_SV_SERVICE);
+    if (R_FAILED(r)) {
+        return r;
+    }
+    u32* c = getThreadCommandBuffer();
+    c[0] = IPC_MakeHeader(3, 0, 0);
+    r = svcSendSyncRequest(h);
+    if (R_SUCCEEDED(r)) {
+        r = (Result)c[1];
+        u32 len = c[2];
+        if (R_SUCCEEDED(r)) {
+            if (len > 160) {
+                len = 160;
+            }
+            if (len > n - 1) {
+                len = (u32)(n - 1);
+            }
+            memcpy(out, &c[3], len);
+            out[len] = '\0';
+        }
+    }
+    svcCloseHandle(h);
+    return r;
 }
 
 /* ---- Heartbeat ---- */
