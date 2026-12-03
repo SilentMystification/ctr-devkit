@@ -32,6 +32,8 @@
  * Device to client: text lines; the last is "done" or "error <code> <text>".
  */
 #include <errno.h>
+#include <time.h>
+#include <sys/stat.h>
 #include <fcntl.h>
 #include <malloc.h>
 #include <poll.h>
@@ -253,11 +255,13 @@ static void set_next(bool self, u64 tid, const char* args) {
 }
 
 static void emu_write_args(void) {
-    if (access(EMU_MARKER, F_OK) != 0) {
-        return;
-    }
+    /* Also on the console: the file is the fallback when the deliver argument arrives empty (2026-12-03, New 3DS,
+     * Luma: after a self chainload the new process received 0x300 zero bytes; devupdate_launch_args then reads this
+     * file and removes it). */
     FILE* f = fopen(EMU_ARGS, "w");
     if (f != NULL) {
+        /* "@<seconds>\n" first: the card's file times read 0 here, so the age comes from inside the file. */
+        fprintf(f, "@%lld\n", (long long)time(NULL));
         fwrite(s_next_args, 1, strnlen(s_next_args, sizeof(s_next_args)), f);
         fclose(f);
     }
@@ -321,6 +325,22 @@ bool devupdate_launched(void) {
     return s_launched;
 }
 
+static Result s_recv_rc;
+static bool s_recv_got, s_recv_prefix;
+static u8 s_recv_head[16];
+static u64 s_recv_sender;
+static int s_file_state = -1; /* -1 not looked, 0 absent, 1 stale, 2 read with prefix, 3 read without prefix */
+static long s_file_age;
+void devupdate_launch_args_file(int* state, long* age) { *state = s_file_state; *age = s_file_age; }
+const u8* devupdate_launch_args_head(uint64_t* sender) { *sender = s_recv_sender; return s_recv_head; }
+/* Diagnostics of the one APT_ReceiveDeliverArg (why a relaunch came back without its switches). */
+void devupdate_launch_args_diag(int32_t* rc, bool* received, bool* prefix) {
+    devupdate_launch_args();
+    *rc = s_recv_rc;
+    *received = s_recv_got;
+    *prefix = s_recv_prefix;
+}
+
 const char* devupdate_launch_args(void) {
     static char args[DELIVER_BYTES + 1];
     static bool read;
@@ -334,20 +354,47 @@ const char* devupdate_launch_args(void) {
     bool received = false;
     memset(buf, 0, sizeof(buf));
     Result r = APT_ReceiveDeliverArg(buf, sizeof(buf), hmac, &sender, &received);
+    s_recv_rc = r;
+    s_recv_got = received;
+    s_recv_prefix = received && memcmp(buf, ARG_PREFIX, ARG_PREFIX_LEN) == 0;
+    memcpy(s_recv_head, buf, sizeof(s_recv_head));
+    s_recv_sender = sender;
     if (R_SUCCEEDED(r) && received && memcmp(buf, ARG_PREFIX, ARG_PREFIX_LEN) == 0) {
         size_t n = strnlen((const char*)buf + ARG_PREFIX_LEN, sizeof(buf) - ARG_PREFIX_LEN);
         memcpy(args, buf + ARG_PREFIX_LEN, n);
         args[n] = '\0';
         s_launched = true;
+        remove(EMU_ARGS); /* the deliver argument came through: the fallback file of this relaunch is not needed */
     } else {
-        FILE* f = fopen(EMU_ARGS, "r"); /* the Azahar harness's stand-in for deliver arguments */
+        /* The Azahar harness's stand-in for deliver arguments, and the console fallback (emu_write_args). Only a
+         * file written in the last 120 s counts: a start from the HOME Menu later must not take old switches. */
+        /* The file is "@<seconds>\n" + "ctrdk:..." (written by emu_write_args; counts for 120 s, so a later start
+         * from the HOME Menu does not take old switches), or plain "ctrdk:..." from the Azahar harness (EMU_MARKER). */
+        FILE* f = fopen(EMU_ARGS, "r");
+        s_file_state = f != NULL ? 3 : 0;
         if (f != NULL) {
             size_t got = fread(buf, 1, sizeof(buf) - 1, f);
             fclose(f);
             remove(EMU_ARGS);
             buf[got] = '\0';
-            if (got >= ARG_PREFIX_LEN && memcmp(buf, ARG_PREFIX, ARG_PREFIX_LEN) == 0) {
-                memcpy(args, buf + ARG_PREFIX_LEN, got - ARG_PREFIX_LEN + 1);
+            const char* a = (const char*)buf;
+            bool ok = false;
+            if (buf[0] == '@') {
+                long long t = strtoll(a + 1, NULL, 10);
+                s_file_age = (long)(time(NULL) - t);
+                ok = s_file_age >= -5 && s_file_age <= 120;
+                const char* nl = strchr(a, '\n');
+                a = nl != NULL ? nl + 1 : a + got;
+                if (!ok) {
+                    s_file_state = 1;
+                }
+            } else {
+                ok = access(EMU_MARKER, F_OK) == 0;
+            }
+            size_t n = strlen(a);
+            if (ok && n >= ARG_PREFIX_LEN && memcmp(a, ARG_PREFIX, ARG_PREFIX_LEN) == 0) {
+                s_file_state = 2;
+                memcpy(args, a + ARG_PREFIX_LEN, n - ARG_PREFIX_LEN + 1);
                 s_launched = true;
             }
         }

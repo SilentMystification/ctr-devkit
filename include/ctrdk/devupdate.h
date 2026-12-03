@@ -274,6 +274,9 @@ void devupdate_set_next_args(const char* args);
 /* The switch text this launch received as APT deliver arguments; "" if
  * none. Read once (the first call), any time, also before devupdate_start. */
 const char* devupdate_launch_args(void);
+const uint8_t* devupdate_launch_args_head(uint64_t* sender); /* first 16 bytes of the received deliver arg, and its sender */
+void devupdate_launch_args_file(int* state, long* age); /* fallback file: -1 not looked, 0 absent, 1 stale, 2 used, 3 bad; age s */
+void devupdate_launch_args_diag(int32_t* rc, bool* received, bool* prefix); /* APT_ReceiveDeliverArg result, received, our prefix seen */
 /* This launch was started by devupdate (a restart, a push's relaunch, the
  * bootstrap's jump), even with no switches. */
 bool devupdate_launched(void);
