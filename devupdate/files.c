@@ -203,10 +203,12 @@ bool du_files_path(char* out, size_t n, const char* rel) {
 }
 
 #define LUMA_DUMPS_DIR "sdmc:/luma/dumps"
-static bool s_ro_luma; /* this request's read-only root is LUMA_DUMPS_DIR (the server thread only) */
+#define CTRDK_DIR "sdmc:/3ds/ctrdk"
+static bool s_ro_luma; /* this request's read-only root is s_ro_root (the server thread only) */
+static const char* s_ro_root = LUMA_DUMPS_DIR; /* LUMA_DUMPS_DIR ("@luma/") or CTRDK_DIR ("@ctrdk/") */
 
 bool du_files_ro_path(char* out, size_t n, const char* rel) {
-    const char* root = s_ro_luma ? LUMA_DUMPS_DIR : du_cfg()->files_ro_dir;
+    const char* root = s_ro_luma ? s_ro_root : du_cfg()->files_ro_dir;
     if (!s_ro_luma && !du_files_ro_enabled()) {
         return false;
     }
@@ -490,11 +492,18 @@ void du_cmd_files(int fd, const char* args, uint32_t size, uint32_t crc) {
     }
     bool ro = rel[0] == '@' && rel[1] == '/'; /* "@/<path>": files_ro_dir */
     s_ro_luma = strncmp(rel, "@luma/", 6) == 0 || strcmp(rel, "@luma") == 0; /* Luma3DS's dumps, read-only */
+    bool ctrdk = strncmp(rel, "@ctrdk/", 7) == 0 || strcmp(rel, "@ctrdk") == 0; /* the supervisor's folder, read-only */
     if (ro) {
         rel += 2;
     } else if (s_ro_luma) {
         ro = true;
+        s_ro_root = LUMA_DUMPS_DIR;
         rel += rel[5] == '/' ? 6 : 5;
+    } else if (ctrdk) {
+        ro = true;
+        s_ro_luma = true;
+        s_ro_root = CTRDK_DIR;
+        rel += rel[6] == '/' ? 7 : 6;
     }
     if (!s_ro_luma && (ro ? !du_files_ro_enabled() : !du_files_enabled())) {
         du_send_line(fd, ro ? "error 19 this app has no read-only files folder" : "error 19 this app has no files folder");
