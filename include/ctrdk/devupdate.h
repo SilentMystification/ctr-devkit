@@ -17,6 +17,7 @@
  *   files    put/get/ls/rm in one app-chosen SD folder (files_dir), CRC32-checked
  *   queue    add/list/clear/start/status: a list of test runs that the title
  *            works through by relaunching itself (see "Queue" below)
+ *   reboot   dev recovery: the server thread reboots the console back into this title (config allow_reboot)
  *   set      "key=value" to the app's on_set callback while it runs (a live switch change, no relaunch)
  * The device answers with text lines and ends each request with "done" or
  * "error <code> <text>".
@@ -91,7 +92,8 @@ typedef enum {
     DEVUPDATE_REQ_REPORT,
     DEVUPDATE_REQ_RECOVERY, /* recovery mode starting (no PC request) */
     DEVUPDATE_REQ_QUEUE_RUN, /* a queue entry ended: the library relaunches for the next */
-    DEVUPDATE_REQ_SET        /* a live key=value change */
+    DEVUPDATE_REQ_SET,       /* a live key=value change */
+    DEVUPDATE_REQ_REBOOT     /* dev recovery: reboot the console back into this title */
 } DevUpdateRequest;
 
 typedef struct {
@@ -229,6 +231,15 @@ typedef struct {
      * non-zero code to refuse (reply: the reason, sent as "error 30 <reply>"). reply has room for reply_n bytes and
      * starts as "". NULL: every set is refused. */
     int (*on_set)(const char* key, const char* value, char* reply, size_t reply_n, void* user);
+    /* The "reboot" command (dev builds only; the app decides, so a retail build leaves allow_reboot false and the
+     * command is refused). For recovery from a dead GPU: the server thread, with no GPU or gfx call on the path,
+     * flushes (on_reboot, optional: flush the app's log to the card; runs on the server thread; return non-zero to
+     * refuse) and then reboots the console straight back into this title: NS_RebootToTitle(MEDIATYPE_SD, own title
+     * ID, 0) over ns:s (the exheader needs "ns:s" in ServiceAccessControl). Fallback order, each step only when the
+     * one before failed to start or did not end the process in 15 s: 1. NS_RebootToTitle (comes back in the app);
+     * 2. APT_HardwareResetAsync (a hardware reset: comes back at the HOME Menu, not in the app). */
+    bool allow_reboot;
+    int (*on_reboot)(void* user);
     /* Informational messages: level 0 error, 1 warning, 2 info. */
     void (*log)(int level, const char* text, void* user);
     void* user;

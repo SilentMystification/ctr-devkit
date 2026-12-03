@@ -16,7 +16,7 @@
 #define DU_PROTO_VERSION 1
 #define DU_VERSION_MAX 47 /* longest incoming version text kept (a longer one is cut, not refused) */
 
-enum { DU_CMD_PING = 1, DU_CMD_PUSH, DU_CMD_RESTART, DU_CMD_REPORT, DU_CMD_LAUNCH, DU_CMD_FILES, DU_CMD_QUEUE, DU_CMD_SET };
+enum { DU_CMD_PING = 1, DU_CMD_PUSH, DU_CMD_RESTART, DU_CMD_REPORT, DU_CMD_LAUNCH, DU_CMD_FILES, DU_CMD_QUEUE, DU_CMD_SET, DU_CMD_REBOOT };
 enum {
     DU_FLAG_RELAUNCH = 1u << 0,
     DU_FLAG_LAUNCH = 1u << 1,

@@ -78,6 +78,7 @@ typedef DuHeader Header;
 #define CMD_FILES DU_CMD_FILES
 #define CMD_QUEUE DU_CMD_QUEUE
 #define CMD_SET DU_CMD_SET
+#define CMD_REBOOT DU_CMD_REBOOT
 #define FLAG_RELAUNCH DU_FLAG_RELAUNCH
 #define FLAG_LAUNCH DU_FLAG_LAUNCH
 #define FLAG_VERSION DU_FLAG_VERSION
@@ -894,6 +895,7 @@ static int request_of(u16 cmd) {
     case CMD_FILES: return DEVUPDATE_REQ_FILES;
     case CMD_QUEUE: return DEVUPDATE_REQ_QUEUE;
     case CMD_SET: return DEVUPDATE_REQ_SET;
+    case CMD_REBOOT: return DEVUPDATE_REQ_REBOOT;
     default: return DEVUPDATE_REQ_NONE;
     }
 }
@@ -920,6 +922,47 @@ static void do_set(int fd, char* args, bool recovery) {
     } else {
         send_line(fd, "error 30 %s", reply[0] != '\0' ? reply : "refused");
     }
+}
+
+/* reboot: dev recovery from a dead GPU. Server thread only, no GPU/gfx call: log, flush (on_reboot), reply, then
+ * NS_RebootToTitle(SD, own title ID); if that fails or the process is still alive after 15 s,
+ * APT_HardwareResetAsync (the console comes back at the HOME Menu, not in the app). Returns only on failure. */
+static void do_reboot(int fd) {
+    if (!s_cfg.allow_reboot) {
+        send_line(fd, "error 31 reboot is not enabled in this build");
+        return;
+    }
+    if (s_title_id == 0) {
+        send_line(fd, "error 31 own title ID unknown");
+        return;
+    }
+    static const char* const k_reboot[] = {"Reboot console"};
+    du_view_plan(1, k_reboot);
+    du_view_main(0);
+    du_view_step("reboot");
+    log_msg(1, "devupdate: reboot requested: NS_RebootToTitle(SD, %016llx)", (unsigned long long)s_title_id);
+    if (s_cfg.on_reboot != NULL && s_cfg.on_reboot(s_cfg.user) != 0) {
+        send_line(fd, "error 31 refused by the app");
+        return;
+    }
+    send_line(fd, "ok rebooting into %016llx (NS_RebootToTitle; the console is gone for about 40 s)",
+              (unsigned long long)s_title_id);
+    Result r = nsInit();
+    if (R_SUCCEEDED(r)) {
+        r = NS_RebootToTitle(MEDIATYPE_SD, s_title_id, 0);
+        nsExit();
+    }
+    log_msg(0, "devupdate: NS_RebootToTitle: %08lx", (unsigned long)r);
+    if (R_SUCCEEDED(r)) {
+        svcSleepThread(15000000000LL);
+        log_msg(0, "devupdate: still alive 15 s after NS_RebootToTitle");
+    }
+    Result h = APT_HardwareResetAsync(); /* comes back at the HOME Menu */
+    log_msg(0, "devupdate: APT_HardwareResetAsync: %08lx (back at HOME, not in the app)", (unsigned long)h);
+    if (R_SUCCEEDED(h)) {
+        svcSleepThread(15000000000LL);
+    }
+    send_line(fd, "error 31 reboot failed: ns=%08lx apt=%08lx", (unsigned long)r, (unsigned long)h);
 }
 
 static void handle_client(int fd, bool recovery, const char* peer) {
@@ -1006,6 +1049,7 @@ static void handle_client(int fd, bool recovery, const char* peer) {
         break;
     case CMD_PUSH: do_push(fd, &h, args, recovery); break;
     case CMD_SET: do_set(fd, args, recovery); break;
+    case CMD_REBOOT: do_reboot(fd); break;
     case CMD_FILES:
         du_view_plan(1, k_files);
         du_view_main(0);
