@@ -15,6 +15,7 @@
 
 #include <3ds.h>
 
+#include "ctrdk/threadname.h"
 #include "ctrdk/supervisor.h"
 
 #define CHUNK 0x10000
@@ -756,14 +757,18 @@ extern bool devupdate_in_recovery(void) __attribute__((weak));
 static volatile uint32_t s_hb_frame, s_hb_flags, s_hb_sent;
 static volatile int s_hb_open;
 static int s_hb_started;
+static volatile int s_quit; /* ctrdk_supervisor_stop */
+static LightEvent s_hb_wake;
+static Thread s_hb_thread, s_ens_thread;
 
 /* The client thread: the only place that talks to the service, so the app's frame loop never waits
  * for the supervisor. */
 static void hb_main(void* arg) {
     (void)arg;
+    ctrdk_thread_name_self_opt("sv-heartbeat");
     Handle session = 0;
     u64 next_try = 0; /* ticks; 0 = at once */
-    for (;;) {
+    while (!s_quit) {
         u64 now = svcGetSystemTick();
         if (session == 0 && now >= next_try) {
             next_try = now + (u64)HB_RETRY_S * SYSCLOCK_ARM11;
@@ -800,8 +805,72 @@ static void hb_main(void* arg) {
                 s_hb_open = 1;
             }
         }
-        svcSleepThread(HB_PERIOD_NS);
+        LightEvent_WaitTimeout(&s_hb_wake, HB_PERIOD_NS); /* ends early at ctrdk_supervisor_stop */
     }
+    if (session != 0) {
+        svcCloseHandle(session);
+    }
+}
+
+/* ---- The one start, off the app's frame thread ---- */
+
+/* PM's start of the module can take about 10 s (console 2026-12-03): a start made on the game thread stalled the
+ * game. This runs ctrdk_supervisor_ensure() once on its own low-priority thread; the caller never waits. The PM rules
+ * stay: one PM call at a time (one thread, one call), no repeated ensure (the second call returns at once), the
+ * module's own 60 s back-off after a failure (guarded_start). */
+static volatile int s_ens_started;
+static void (*volatile s_ens_done)(int32_t result, uint32_t ms, void* user);
+static void* volatile s_ens_user;
+
+static void ensure_main(void* arg) {
+    (void)arg;
+    ctrdk_thread_name_self_opt("sv-ensure");
+    u64 t0 = svcGetSystemTick();
+    int32_t r = s_quit ? 0 : ctrdk_supervisor_ensure();
+    uint32_t ms = (uint32_t)((svcGetSystemTick() - t0) / (SYSCLOCK_ARM11 / 1000u));
+    if (s_ens_done != NULL) {
+        s_ens_done(r, ms, s_ens_user);
+    }
+}
+
+int ctrdk_supervisor_ensure_async(void (*done)(int32_t result, uint32_t ms, void* user), void* user) {
+    if (__atomic_exchange_n(&s_ens_started, 1, __ATOMIC_ACQ_REL)) {
+        return 0; /* once only */
+    }
+    s_ens_done = done;
+    s_ens_user = user;
+    s_ens_thread = threadCreate(ensure_main, NULL, 0x4000, 0x3F, -2, false);
+    if (s_ens_thread == NULL) {
+        if (done != NULL) {
+            done((int32_t)0xFFFFFFFF, 0, user); /* no thread: nothing was started */
+        }
+        return -1;
+    }
+    return 1;
+}
+
+int ctrdk_supervisor_stop(unsigned timeout_ms) {
+    int left = 0;
+    s_quit = 1;
+    LightEvent_Signal(&s_hb_wake);
+    u64 ns = (u64)timeout_ms * 1000000ULL;
+    if (s_hb_thread != NULL) {
+        if (threadJoin(s_hb_thread, ns) == 0) {
+            threadFree(s_hb_thread);
+            s_hb_thread = NULL;
+        } else {
+            left++;
+        }
+    }
+    if (s_ens_thread != NULL) {
+        if (threadJoin(s_ens_thread, ns) == 0) {
+            threadFree(s_ens_thread);
+            s_ens_thread = NULL;
+        } else {
+            left++; /* still inside PM or AM */
+        }
+    }
+    return left;
 }
 
 void ctrdk_supervisor_heartbeat(uint32_t frame, uint32_t flags) {
@@ -812,7 +881,8 @@ void ctrdk_supervisor_heartbeat(uint32_t frame, uint32_t flags) {
         /* Lowest priority on the app's own core: it runs while the game thread waits (vblank). */
         /* 8 KiB: hb_main calls ctrdk_supervisor_ensure (file reads, snprintf with 64-bit values, the preflight's
          * 512-byte block): 2.4 KiB of frames measured, too near the old 4 KiB (a thread stack has no guard page) */
-        threadCreate(hb_main, NULL, 0x2000, 0x3F, -2, true);
+        LightEvent_Init(&s_hb_wake, RESET_ONESHOT);
+        s_hb_thread = threadCreate(hb_main, NULL, 0x2000, 0x3F, -2, false);
     }
 }
 

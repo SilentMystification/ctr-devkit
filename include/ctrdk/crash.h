@@ -149,6 +149,10 @@ void crash_add_shutdown_hook(CrashStage stage, void (*fn)(void* user), void* use
 void crash_wd_progress(void);
 void crash_wd_hold(bool hold);
 void crash_wd_quiesce(void);
+/* Exit path, after crash_wd_quiesce: ends the watchdog monitor and the guard thread and joins them (at most
+ * timeout_ms in all). Returns how many did not end. The guard (which ends the process when a checkpoint is missed)
+ * stops last, so the exit is guarded until then. Call it after the last step that could hang. */
+int crash_stop_threads(unsigned timeout_ms);
 int crash_wd_held(void);
 /* Call from a thread that keeps ticking while the game thread may not (the vblank thread). */
 void crash_wd_alive(void);

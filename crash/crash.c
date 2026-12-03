@@ -33,6 +33,7 @@
 
 #include <3ds.h>
 
+#include "ctrdk/threadname.h"
 #include "ctrdk/crash.h"
 #include "ctrdk/fbtext.h"
 
@@ -121,10 +122,16 @@ void crash_guard_arm(const char* what, unsigned ms) {
 }
 void crash_guard_disarm(void) { s_guard_ms = 0; }
 
+static volatile int s_guard_quit; /* crash_stop_threads */
+
 static void guard_main(void* arg) {
     (void)arg;
+    ctrdk_thread_name_self_opt("guard");
     for (;;) {
         svcSleepThread(250000000LL);
+        if (s_guard_quit) {
+            return;
+        }
         u32 dl = s_guard_ms;
         if (dl != 0 && (s32)(uptime_ms() - dl) >= 0) {
             static const char m[] = "[CRASH] guard: a checkpoint was not reached, ending the process\n";
@@ -373,6 +380,30 @@ void crash_wd_quiesce(void) {
         svcSleepThread(10000000LL);
     }
     s_wd_quit = 1;
+}
+
+int crash_stop_threads(unsigned timeout_ms) {
+    int left = 0;
+    s_wd_quit = 1;
+    u64 ns = (u64)timeout_ms * 1000000ULL;
+    if (s_wd_thread != NULL && threadGetCurrent() != s_wd_thread) {
+        if (threadJoin(s_wd_thread, ns) == 0) {
+            threadFree(s_wd_thread);
+            s_wd_thread = NULL;
+        } else {
+            left++;
+        }
+    }
+    s_guard_quit = 1;
+    if (s_guard_thread != NULL && threadGetCurrent() != s_guard_thread) {
+        if (threadJoin(s_guard_thread, ns) == 0) {
+            threadFree(s_guard_thread);
+            s_guard_thread = NULL;
+        } else {
+            left++;
+        }
+    }
+    return left;
 }
 
 /* Ends the crash screen's wait. With no crash in progress (the updater's relaunch deadline: the app's own exit
@@ -997,6 +1028,7 @@ static void hang_report_main(void* arg) {
 
 static void watchdog_main(void* arg) {
     (void)arg;
+    ctrdk_thread_name_self_opt("watchdog");
     u32 last = s_wd_counter;
     u32 last_alive = s_wd_alive;
     int stalled = 0;

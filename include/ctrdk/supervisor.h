@@ -209,6 +209,16 @@ int32_t ctrdk_supervisor_uninstall(CtrdkSvResult* out);
  * result, or CTRDK_SV_ERR_BLOCKED / CTRDK_SV_ERR_PREFLIGHT. */
 int32_t ctrdk_supervisor_ensure(void);
 
+/* The same one start on its own thread (lowest priority), for an app whose frame thread must never wait on PM or AM
+ * (the start can take about 10 s). Once only: a second call returns 0 and does nothing. Returns 1 when the thread
+ * runs, -1 when it could not be made. done (optional) is called on that thread when the start ended, with ensure()'s
+ * result and the time in ms. */
+int ctrdk_supervisor_ensure_async(void (*done)(int32_t result, uint32_t ms, void* user), void* user);
+
+/* Exit path: ends the heartbeat thread and the ensure thread and joins them (at most timeout_ms each). Returns how
+ * many did not end (the ensure thread inside a slow PM call). After it no supervisor thread is started again. */
+int ctrdk_supervisor_stop(unsigned timeout_ms);
+
 /* Once per frame (or less often) from the app's frame loop. It only stores frame and flags
  * (CTRDK_SV_HB_*) and never blocks: a low-priority client thread, made on the first call, sends the
  * latest values to the supervisor's service once per second. Without the supervisor it does
