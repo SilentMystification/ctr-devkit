@@ -21,6 +21,7 @@ set(sv_common
     "${CMAKE_CURRENT_LIST_DIR}/server.c"
     "${CMAKE_CURRENT_LIST_DIR}/actions.c"
     "${CMAKE_CURRENT_LIST_DIR}/hb.c"
+    "${CMAKE_CURRENT_LIST_DIR}/wd.c"
     "${CMAKE_CURRENT_LIST_DIR}/policy.c"
     "${CMAKE_CURRENT_LIST_DIR}/dbg.c"
     "${CMAKE_CURRENT_LIST_DIR}/gdbstub.c"

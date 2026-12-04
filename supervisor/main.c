@@ -126,7 +126,7 @@ void __wrap_svcBreak(UserBreakType reason) {
 
 /* ---- Faults ---- */
 
-static u8 s_exc_stack[4][0x800] __attribute__((aligned(8)));
+static u8 s_exc_stack[10][0x800] __attribute__((aligned(8)));
 
 static void on_exception(ERRF_ExceptionInfo* info, CpuRegisters* regs) {
     (void)info;
@@ -135,7 +135,7 @@ static void on_exception(ERRF_ExceptionInfo* info, CpuRegisters* regs) {
 }
 
 void sv_guard_thread(int i) {
-    if (i >= 0 && i < 4) {
+    if (i >= 0 && i < 10) {
         threadOnException(on_exception, s_exc_stack[i] + sizeof(s_exc_stack[i]), WRITE_DATA_TO_HANDLER_STACK);
     }
 }
@@ -329,6 +329,11 @@ int main(void) {
     bool hb_ok = sv_hb_start(); /* before the network: heartbeats count from the game's first frame */
     sv_stage("heartbeat service %s rc %08lx", hb_ok ? "registered" : "FAILED", (unsigned long)sv_hb_result());
     sv_hb_set_debug(s_cfg.debug);
+    /* The watchdog has its own thread, started here and not in the server loop: it needs no network. Nothing is
+     * created unless a game is known and watch > 0 (or a resume after a reboot is pending). */
+    sv_wdg_init(&s_cfg);
+    sv_log("supervisor: init: watchdog %s (watch %lu, game %016llx)", s_cfg.watch_s != 0 ? "armed" : "off",
+           (unsigned long)s_cfg.watch_s, (unsigned long long)s_cfg.game_title_id);
     sv_log("supervisor: init: heartbeat service %s: %s rc %08lx", CTRDK_SV_SERVICE, hb_ok ? "registered" : "FAILED",
            (unsigned long)sv_hb_result());
 
@@ -378,6 +383,7 @@ int main(void) {
     }
     s_quit = true;
     threadJoin(t, 2000000000LL); /* the server checks s_quit every 0.5 s */
+    sv_wdg_stop();
     sv_hb_stop();
     if (s_cfg.ndm_hold) {
         sv_ndm_hold(false);

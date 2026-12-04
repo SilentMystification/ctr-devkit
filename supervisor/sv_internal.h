@@ -10,6 +10,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "policy.h"
+
 typedef struct {
     uint16_t port;
     bool enabled;             /* enabled=1: an opted-in game wrote it (client ensure()); without it the module ends at once */
@@ -25,7 +27,12 @@ typedef struct {
     bool ndm_hold;            /* hold NDM's infrastructure state */
     bool log_file;            /* append to CTRDK_SV_LOG */
     bool debug;               /* the debugger commands and the hang snapshot (default on) */
-    bool snap_on_hang;        /* a thread snapshot before each watchdog relaunch (default on) */
+    bool snap_on_hang;        /* a thread snapshot before a watchdog relaunch of a process that still runs (default on) */
+    bool recover;             /* the watchdog may climb the reboot ladder (default on; off: it only logs and disarms) */
+    uint32_t reboot_max;      /* ladder runs per reboot_window_s (default 3) */
+    uint32_t reboot_window_s; /* default 1800 */
+    bool relaunch_on_exit;    /* relaunch a game whose process is gone (default off: a clean exit to HOME stays) */
+    bool resume;              /* after a ladder reboot, launch the game again with its last switches (default on) */
     const char* kind;         /* "sysmodule" or "app" */
     const char* version;      /* build stamp */
 } SvConfig;
@@ -36,6 +43,14 @@ void sv_config_defaults(SvConfig* cfg);
  * Returns SV_CONFIG_OK, SV_CONFIG_ABSENT (no such file) or SV_CONFIG_ERROR (open or read failed: an unreliable SD). */
 enum { SV_CONFIG_OK = 0, SV_CONFIG_ABSENT = 1, SV_CONFIG_ERROR = -1 };
 int sv_config_load(SvConfig* cfg, bool with_port);
+
+/* The game's title: game= or the one a push named. */
+uint64_t sv_game_tid(const SvConfig* cfg);
+/* The watchdog thread's calls into the server (server.c). */
+int32_t sv_server_relaunch(const SvConfig* cfg);                       /* terminate, GPU reset, launch with the last switches */
+int32_t sv_server_launch_only(const SvConfig* cfg, const char* sw);    /* launch (no terminate); remembers sw */
+void sv_server_note(const char* text);                                  /* the `last=` line of status */
+void sv_server_switches(char* out, size_t n);                           /* the last launch's switches */
 
 /* The server loop: accepts one client at a time and answers it, and runs the watchdog between
  * requests. Returns when *quit is set (checked at least every 0.5 s) or after the exit command
@@ -58,6 +73,25 @@ void sv_stage_last(char* out, size_t n);
 /* The fault guard of thread slot i (0 main, 1 server, 2 heartbeat, 3 GPU reset): an exception
  * handler that ends the process. A no-op in the app build. */
 void sv_guard_thread(int i);
+
+/* ---- wd.c: the watchdog thread (no network, no server loop) ---- */
+/* Idempotent. Sets the policy from cfg and arms it when watch= is set; starts the watchdog thread when a game
+ * is known and the watchdog is armed (or a post-reboot resume is pending); otherwise nothing is created. */
+void sv_wdg_init(SvConfig* cfg);
+void sv_wdg_arm(uint32_t secs);   /* the PC's `watch N`: arms (creates the thread when needed) or disarms */
+void sv_wdg_launched(void);       /* after any launch by the supervisor */
+void sv_wdg_pushed(void);         /* after a push or a launch by the PC: the relaunch budget is full again */
+void sv_wdg_expect_stopped(void); /* the PC ended the game: its absence is wanted until the next launch */
+void sv_wdg_set_max(uint32_t max_relaunches);
+void sv_wdg_pull(void);           /* copy the newest heartbeat into the policy */
+void sv_wdg_get(SvWatch* out, uint32_t* beats_seen);
+void sv_wdg_stop(void);           /* ends the thread (the module's exit) */
+/* The server's actions (terminate, launch, push, title, gdb, reboot, snap) and the watchdog's recovery exclude
+ * each other. begin waits up to wait_ms; false = the watchdog is recovering right now. */
+bool sv_act_begin(unsigned wait_ms, unsigned busy_max_s); /* busy_max_s: how long the watchdog respects it (0: 600) */
+void sv_act_end(void);
+/* One line for status ("wd core=3 state=... "). */
+void sv_wdg_status_line(char* out, size_t n);
 
 /* ---- hb.c: the heartbeat service ---- */
 typedef struct {

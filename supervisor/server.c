@@ -2,7 +2,8 @@
  *
  * One client at a time, every receive bounded by a timeout, so a stalled PC never holds it.
  * Nothing here waits for the watched app: PM, NS and AM calls return within their own limits
- * (actions.c), and the watchdog runs between requests on this thread.
+ * (actions.c). The watchdog is not here any more: wd.c runs it on its own thread, which works without
+ * the network and while this thread is stuck. Commands that act on the game hold sv_act_begin().
  *
  * Commands (docs/CTR_DEVKIT_PLAN.md "Supervisor"):
  *   1      ping                    one "pong supervisor ..." line
@@ -171,6 +172,10 @@ void sv_config_defaults(SvConfig* cfg) {
     cfg->log_file = true;
     cfg->debug = true;
     cfg->snap_on_hang = true;
+    cfg->recover = true;
+    cfg->reboot_max = 3;
+    cfg->reboot_window_s = 1800;
+    cfg->resume = true;
 }
 
 int sv_config_load(SvConfig* cfg, bool with_port) {
@@ -222,6 +227,16 @@ int sv_config_load(SvConfig* cfg, bool with_port) {
             cfg->debug = x != 0;
         } else if (strcmp(line, "snap_on_hang") == 0) {
             cfg->snap_on_hang = x != 0;
+        } else if (strcmp(line, "recover") == 0) {
+            cfg->recover = x != 0;
+        } else if (strcmp(line, "reboot_max") == 0 && x >= 0 && x <= 15) {
+            cfg->reboot_max = (uint32_t)x;
+        } else if (strcmp(line, "reboot_window_s") == 0 && x > 0 && x <= 86400) {
+            cfg->reboot_window_s = (uint32_t)x;
+        } else if (strcmp(line, "relaunch_on_exit") == 0) {
+            cfg->relaunch_on_exit = x != 0;
+        } else if (strcmp(line, "resume") == 0) {
+            cfg->resume = x != 0;
         }
     }
     bool bad = ferror(f) != 0;
@@ -334,8 +349,7 @@ static u32 crc_update(u32 crc, const u8* p, u32 n) {
 /* ---- State ---- */
 
 static u8 s_buf[CHUNK] __attribute__((aligned(64))); /* push and files: this thread only */
-static SvWatch s_wd;
-static uint32_t s_beats_seen;
+static LightLock s_sw_lock = 1;
 static char s_switches[MAX_ARGS + 1]; /* the last launch's switches: the watchdog relaunches with them */
 static char s_last[200] = "none";     /* the last action, for status */
 static uint64_t s_game_override;      /* a push named the game when game= was 0 */
@@ -343,17 +357,27 @@ static uint64_t s_game_override;      /* a push named the game when game= was 0 
 static u64 now_ms(void) { return svcGetSystemTick() / (SYSCLOCK_ARM11 / 1000u); }
 
 static uint64_t game_tid(const SvConfig* cfg) { return cfg->game_title_id != 0 ? cfg->game_title_id : s_game_override; }
+uint64_t sv_game_tid(const SvConfig* cfg) { return game_tid(cfg); }
 
-static void set_last(const char* text) { snprintf(s_last, sizeof(s_last), "[%u] %.180s", uptime_s(), text); }
-
-static void pull_beat(void) {
-    SvBeat b;
-    sv_hb_get(&b);
-    if (b.count != s_beats_seen) {
-        s_beats_seen = b.count;
-        sv_wd_heartbeat(&s_wd, b.frame, b.flags, b.tick / (SYSCLOCK_ARM11 / 1000u));
-    }
+static void set_switches(const char* sw) {
+    LightLock_Lock(&s_sw_lock);
+    snprintf(s_switches, sizeof(s_switches), "%s", sw);
+    LightLock_Unlock(&s_sw_lock);
 }
+
+void sv_server_switches(char* out, size_t n) {
+    LightLock_Lock(&s_sw_lock);
+    snprintf(out, n, "%s", s_switches);
+    LightLock_Unlock(&s_sw_lock);
+}
+
+static LightLock s_last_lock = 1;
+static void set_last(const char* text) {
+    LightLock_Lock(&s_last_lock);
+    snprintf(s_last, sizeof(s_last), "[%u] %.180s", uptime_s(), text);
+    LightLock_Unlock(&s_last_lock);
+}
+void sv_server_note(const char* text) { set_last(text); }
 
 static const char* state_text(int s) { return s == SV_GAME_RUNNING ? "running" : s == SV_GAME_STOPPED ? "stopped" : "unknown"; }
 
@@ -372,8 +396,28 @@ static int32_t relaunch(int fd, const SvConfig* cfg, uint64_t tid, const char* s
     if (fd >= 0) {
         send_line(fd, "%s", rep);
     }
-    snprintf(s_switches, sizeof(s_switches), "%s", switches);
-    sv_wd_launched(&s_wd, now_ms());
+    char sw[MAX_ARGS + 1];
+    snprintf(sw, sizeof(sw), "%s", switches); /* switches may be s_switches itself */
+    set_switches(sw);
+    sv_wdg_launched();
+    set_last(rep);
+    return r;
+}
+
+/* The watchdog thread's calls (wd.c). The caller (wd.c) holds the action lock, like a PC command. */
+int32_t sv_server_relaunch(const SvConfig* cfg) {
+    char sw[MAX_ARGS + 1];
+    sv_server_switches(sw, sizeof(sw));
+    return relaunch(-1, cfg, game_tid(cfg), sw, cfg->gpureset);
+}
+
+int32_t sv_server_launch_only(const SvConfig* cfg, const char* sw) {
+    char rep[200];
+    char keep[MAX_ARGS + 1];
+    snprintf(keep, sizeof(keep), "%s", sw);
+    int32_t r = sv_launch(cfg, game_tid(cfg), keep, rep, sizeof(rep));
+    set_switches(keep);
+    sv_wdg_launched();
     set_last(rep);
     return r;
 }
@@ -383,17 +427,23 @@ static int32_t relaunch(int fd, const SvConfig* cfg, uint64_t tid, const char* s
 static void do_ping(int fd, const SvConfig* cfg) {
     uint32_t pid = 0;
     int st = sv_game_state(game_tid(cfg), &pid);
-    pull_beat();
+    SvWatch wd;
+    uint32_t beats_seen;
+    sv_wdg_pull();
+    sv_wdg_get(&wd, &beats_seen);
     send_line(fd, "pong supervisor version=%s kind=%s uptime=%u game=%016llx state=%s pid=%lu proto=%d hb=%lu watch=%lu",
               cfg->version, cfg->kind, uptime_s(), (unsigned long long)game_tid(cfg), state_text(st), (unsigned long)pid,
-              DU_PROTO_VERSION, (unsigned long)s_beats_seen, (unsigned long)s_wd.watch_s);
+              DU_PROTO_VERSION, (unsigned long)beats_seen, (unsigned long)wd.watch_s);
     send_line(fd, "done");
 }
 
 static void do_status(int fd, const SvConfig* cfg) {
     uint32_t pid = 0;
     int st = sv_game_state(game_tid(cfg), &pid);
-    pull_beat();
+    SvWatch wd;
+    uint32_t beats_seen;
+    sv_wdg_pull();
+    sv_wdg_get(&wd, &beats_seen);
     u64 now = now_ms();
     struct in_addr ip = {(u32)gethostid()};
     send_line(fd, "status kind=%s", cfg->kind);
@@ -404,19 +454,31 @@ static void do_status(int fd, const SvConfig* cfg) {
     send_line(fd, "status game_state=%s", state_text(st));
     send_line(fd, "status game_pid=%lu", (unsigned long)pid);
     send_line(fd, "status game_dir=%s", cfg->dir[0] ? cfg->dir : "none");
-    if (s_beats_seen == 0) {
+    if (beats_seen == 0) {
         send_line(fd, "status heartbeat=none");
     } else {
         send_line(fd, "status heartbeat=%lu frame=%lu flags=%lu age_ms=%llu stale_ms=%llu since_launch=%lu",
-                  (unsigned long)s_beats_seen, (unsigned long)s_wd.frame, (unsigned long)s_wd.flags,
-                  (unsigned long long)(now > s_wd.beat_ms ? now - s_wd.beat_ms : 0),
-                  (unsigned long long)sv_wd_stale_ms(&s_wd, now), (unsigned long)s_wd.beats);
+                  (unsigned long)beats_seen, (unsigned long)wd.frame, (unsigned long)wd.flags,
+                  (unsigned long long)(now > wd.beat_ms ? now - wd.beat_ms : 0),
+                  (unsigned long long)sv_wd_stale_ms(&wd, now), (unsigned long)wd.beats);
     }
     send_line(fd, "status service=%s rc=%08lx sessions=%lu", sv_hb_result() == 0 ? "registered" : "failed",
               (unsigned long)sv_hb_result(), (unsigned long)sv_hb_sessions());
-    send_line(fd, "status watch=%lu relaunches=%lu max_relaunches=%lu", (unsigned long)s_wd.watch_s,
-              (unsigned long)s_wd.relaunches, (unsigned long)s_wd.max_relaunches);
-    send_line(fd, "status switches=%s", s_switches);
+    send_line(fd, "status watch=%lu relaunches=%lu max_relaunches=%lu", (unsigned long)wd.watch_s,
+              (unsigned long)wd.relaunches, (unsigned long)wd.max_relaunches);
+    {
+        char wl[160];
+        sv_wdg_status_line(wl, sizeof(wl));
+        send_line(fd, "status %s", wl);
+        send_line(fd, "status recover=%d reboot_max=%lu reboot_window_s=%lu relaunch_on_exit=%d resume=%d", cfg->recover ? 1 : 0,
+                  (unsigned long)cfg->reboot_max, (unsigned long)cfg->reboot_window_s, cfg->relaunch_on_exit ? 1 : 0,
+                  cfg->resume ? 1 : 0);
+    }
+    {
+        char sw[MAX_ARGS + 1];
+        sv_server_switches(sw, sizeof(sw));
+        send_line(fd, "status switches=%s", sw);
+    }
     send_line(fd, "status last=%s", s_last);
     send_line(fd, "status config gpureset=%d launch=%s launch_flags=%lx terminate_ms=%lu ndm_hold=%d log=%d", cfg->gpureset,
               cfg->launch_pm ? "pm" : "ns", (unsigned long)cfg->launch_flags, (unsigned long)cfg->terminate_ms,
@@ -445,6 +507,7 @@ static void do_terminate(int fd, const SvConfig* cfg, const char* args) {
     }
     char rep[200];
     sv_terminate(cfg, game_tid(cfg), rep, sizeof(rep));
+    sv_wdg_expect_stopped(); /* its absence is wanted until the next launch */
     send_line(fd, "%s", rep);
     set_last(rep);
     sv_gpu_reset((int)sv_kv_int(args, "gpureset", cfg->gpureset), rep, sizeof(rep));
@@ -458,7 +521,7 @@ static void do_launch(int fd, const SvConfig* cfg, const char* switches) {
     }
     /* A launch of a running title does nothing (F3) and would leave the arguments file behind: end it first. */
     int32_t r = relaunch(fd, cfg, game_tid(cfg), switches, cfg->gpureset);
-    sv_wd_pushed(&s_wd, now_ms()); /* a launch by the PC counts as a push: the relaunch budget is full again */
+    sv_wdg_pushed(); /* a launch by the PC counts as a push: the relaunch budget is full again */
     if (R_FAILED(r)) {
         send_line(fd, "error 23 launch failed: rc=%08lx", (unsigned long)r);
         return;
@@ -472,14 +535,15 @@ static void do_watch(int fd, const char* args) {
         send_line(fd, "error 3 watch: seconds 0..86400");
         return;
     }
-    sv_wd_arm(&s_wd, (uint32_t)n, now_ms());
-    sv_hb_set_watch((uint32_t)n);
+    sv_wdg_arm((uint32_t)n);
     char t[80];
     snprintf(t, sizeof(t), "watch %ld", n);
     set_last(t);
     sv_log("supervisor: %s", t);
-    send_line(fd, "watch armed=%lu relaunches=%lu max_relaunches=%lu", (unsigned long)s_wd.watch_s,
-              (unsigned long)s_wd.relaunches, (unsigned long)s_wd.max_relaunches);
+    SvWatch wd;
+    sv_wdg_get(&wd, NULL);
+    send_line(fd, "watch armed=%lu relaunches=%lu max_relaunches=%lu", (unsigned long)wd.watch_s, (unsigned long)wd.relaunches,
+              (unsigned long)wd.max_relaunches);
     send_line(fd, "done");
 }
 
@@ -658,7 +722,9 @@ static void do_push(int fd, const SvConfig* cfg, const DuHeader* h, const char* 
     if (self) {
         uint64_t g = game_tid(cfg);
         if (g != 0 && sv_game_state(g, NULL) == SV_GAME_STOPPED) {
-            sv_launch(cfg, g, s_switches, rep, sizeof(rep)); /* its ensure() starts the new supervisor */
+            char sw[MAX_ARGS + 1];
+            sv_server_switches(sw, sizeof(sw));
+            sv_launch(cfg, g, sw, rep, sizeof(rep)); /* its ensure() starts the new supervisor */
             send_line(fd, "%s", rep);
         }
         send_line(fd, "exiting: the app's ensure() (at its start, or its heartbeat thread within 10 s) starts the new supervisor");
@@ -671,8 +737,8 @@ static void do_push(int fd, const SvConfig* cfg, const DuHeader* h, const char* 
     send_line(fd, "%s", rep);
     rc = sv_launch(cfg, tid, switches, rep, sizeof(rep));
     send_line(fd, "%s", rep);
-    snprintf(s_switches, sizeof(s_switches), "%s", switches);
-    sv_wd_pushed(&s_wd, now_ms());
+    set_switches(switches);
+    sv_wdg_pushed();
     set_last(rep);
     if (R_FAILED(rc)) {
         send_line(fd, "error 23 installed, but the launch failed: rc=%08lx", (unsigned long)rc);
@@ -685,8 +751,10 @@ relaunch_old:
     if (!self) {
         /* No rollback, but the old build runs again, so the PC can retry here or on devupdate's port. */
         sv_gpu_reset(cfg->gpureset, rep, sizeof(rep));
-        sv_launch(cfg, tid, s_switches, rep, sizeof(rep));
-        sv_wd_launched(&s_wd, now_ms());
+        char sw[MAX_ARGS + 1];
+        sv_server_switches(sw, sizeof(sw));
+        sv_launch(cfg, tid, sw, rep, sizeof(rep));
+        sv_wdg_launched();
         sv_log("supervisor: after the failed push: %s", rep);
     }
 }
@@ -847,6 +915,9 @@ static void do_title(int fd, const SvConfig* cfg, const char* args) {
     uint64_t g = game_tid(cfg);
     if (g != 0 && sv_game_state(g, NULL) != SV_GAME_STOPPED) {
         sv_terminate(cfg, g, rep, sizeof(rep)); /* one application at a time */
+        if (tid != g) {
+            sv_wdg_expect_stopped();
+        }
         send_line(fd, "%s", rep);
     }
     if (s_other_tid != 0 && s_other_tid != tid && sv_game_state(s_other_tid, NULL) != SV_GAME_STOPPED) {
@@ -922,7 +993,7 @@ static void do_gdb(int fd, const SvConfig* cfg, const char* args) {
         sv_gpu_reset(cfg->gpureset, rep, sizeof(rep));
         send_line(fd, "%s", rep);
         r = sv_dbg_launch_attach(cfg, game_tid(cfg), sw, rep, sizeof(rep));
-        snprintf(s_switches, sizeof(s_switches), "%s", sw);
+        set_switches(sw);
         send_line(fd, "%s", rep);
     } else {
         uint32_t pid = (uint32_t)sv_kv_int(args, "pid", 0);
@@ -945,7 +1016,7 @@ static void do_gdb(int fd, const SvConfig* cfg, const char* args) {
     int s = sv_dbg_gdb_serve(fd);
     sv_log("supervisor: gdb session ended (%d), game detached", s);
     set_last("gdb session ended");
-    sv_wd_launched(&s_wd, now_ms()); /* a stopped game was not a hang */
+    sv_wdg_launched(); /* a stopped game was not a hang */
 }
 
 /* selftest: what the module can check about itself without touching the game or PM: a line per check,
@@ -1013,40 +1084,6 @@ static void do_autostart(int fd, const char* args) {
     send_line(fd, "done");
 }
 
-/* ---- Watchdog ---- */
-
-static void watchdog_tick(const SvConfig* cfg) {
-    static u64 s_next;
-    u64 now = now_ms();
-    if (now < s_next) {
-        return;
-    }
-    s_next = now + 1000;
-    pull_beat();
-    if (s_wd.watch_s == 0 || game_tid(cfg) == 0) {
-        return;
-    }
-    int st = sv_game_state(game_tid(cfg), NULL);
-    uint64_t stale = sv_wd_stale_ms(&s_wd, now);
-    int act = sv_wd_tick(&s_wd, st, now);
-    if (act == SV_WD_RELAUNCH) {
-        sv_log("supervisor: watchdog: no heartbeat change for %llu ms (flags %lu, state %s): relaunch %lu of %lu",
-               (unsigned long long)stale, (unsigned long)s_wd.flags, state_text(st), (unsigned long)s_wd.relaunches,
-               (unsigned long)s_wd.max_relaunches);
-        uint32_t pid = 0;
-        if (cfg->debug && cfg->snap_on_hang && sv_game_state(game_tid(cfg), &pid) == SV_GAME_RUNNING) {
-            char path[64];
-            sv_dbg_snapshot(pid, "watchdog", 512, true, NULL, NULL, NULL, NULL, 0, path, sizeof(path));
-        }
-        relaunch(-1, cfg, game_tid(cfg), s_switches, cfg->gpureset);
-    } else if (act == SV_WD_GIVE_UP) {
-        sv_hb_set_watch(0);
-        sv_log("supervisor: watchdog: still no heartbeat after %lu relaunches: disarmed, waiting for the PC",
-               (unsigned long)s_wd.relaunches);
-        set_last("watchdog gave up (disarmed)");
-    }
-}
-
 /* ---- Requests ---- */
 
 static bool token_ok(const SvConfig* cfg, const char* got) {
@@ -1065,7 +1102,7 @@ static void handle_client(int fd, SvConfig* cfg) {
         return;
     }
     sv_config_load(cfg, false); /* game=, dir=, token= and the switches may have changed */
-    s_wd.max_relaunches = cfg->max_relaunches;
+    sv_wdg_set_max(cfg->max_relaunches);
     sv_hb_set_debug(cfg->debug);
     int bad = du_proto_check_header(&h, MAX_ARGS);
     if (bad == 1) {
@@ -1087,6 +1124,12 @@ static void handle_client(int fd, SvConfig* cfg) {
     char incoming[DU_VERSION_MAX + 1];
     if (du_proto_split_args(args, h.args_len, h.flags, incoming, sizeof(incoming)) < 0) {
         incoming[0] = '\0'; /* malformed version area: the whole area is switch text */
+    }
+    bool act = h.cmd == CTRDK_SV_CMD_TERMINATE || h.cmd == CTRDK_SV_CMD_LAUNCH || h.cmd == CTRDK_SV_CMD_PUSH ||
+               h.cmd == CTRDK_SV_CMD_REBOOT || h.cmd == CTRDK_SV_CMD_TITLE || h.cmd == CTRDK_SV_CMD_SNAP || h.cmd == CTRDK_SV_CMD_GDB;
+    if (act && !sv_act_begin(60000, h.cmd == CTRDK_SV_CMD_GDB ? 4u * 3600u : 0)) {
+        send_line(fd, "error 29 busy: the watchdog is recovering the game (see sv_state.txt)");
+        return;
     }
     switch (h.cmd) {
     case CTRDK_SV_CMD_PING: do_ping(fd, cfg); break;
@@ -1114,19 +1157,17 @@ static void handle_client(int fd, SvConfig* cfg) {
                   (unsigned)h.cmd);
         break;
     }
+    if (act) {
+        sv_act_end();
+    }
 }
 
 void sv_serve(SvConfig* cfg, volatile bool* quit) {
     crc_init();
-    sv_wd_init(&s_wd, cfg->max_relaunches);
-    if (cfg->watch_s != 0) {
-        sv_wd_arm(&s_wd, cfg->watch_s, now_ms());
-        sv_hb_set_watch(cfg->watch_s);
-    }
+    sv_wdg_init(cfg); /* idempotent: the module's main() did it before the network */
     int listen_fd = -1;
     bool announced = false;
     while (!*quit && !sv_exit_requested) {
-        watchdog_tick(cfg);
         if (listen_fd < 0) {
             listen_fd = open_listener(cfg->port);
             if (listen_fd < 0) {
