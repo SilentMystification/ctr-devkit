@@ -23,6 +23,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "arm9link"))
+import a9l_decode  # noqa: E402  (the arm9link hang dump inside an ARM9 dump's additional data)
+
 MAGIC = (0xDEADC0DE, 0xDEADCAFE)
 TYPES = ["FIQ", "undefined instruction", "prefetch abort", "data abort"]
 REGS11 = "r0 r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 sp lr pc cpsr dfsr ifsr far fpexc fpinst fpinst2".split()
@@ -62,6 +65,11 @@ def parse(data):
     d = {"processor": proc, "core": core, "version": f"{vmaj}.{vmin}", "type_id": typ,
          "type": TYPES[typ] if typ < len(TYPES) else f"type {typ}", "regs": regs, "code": code, "stack": stack,
          "process": None, "title_id": None, "notes": []}
+    if proc == 9 and a9l_decode.is_a9l_dump(add):
+        try:
+            d["a9l"] = a9l_decode.parse_dump(add)
+        except a9l_decode.A9lError as e:
+            d["notes"].append(f"arm9link dump: {e}")
     if proc == 11 and len(add) >= 16:
         d["process"] = add[:8].split(b"\0")[0].decode(errors="replace")
         d["title_id"] = struct.unpack_from("<Q", add, 8)[0]
@@ -163,8 +171,10 @@ def format_dump(d, name="", syms=None, process=None, title=None):
                 lines.append(f"  {k} {r[k]:08x} {names.get(r[k] & ~1, '?')}")
         for i, w in stack_code:
             lines.append(f"  [sp+{4 * i:03x}] {w:08x} {names.get(w & ~1, '?')}")
-    elif syms is not None:
+    elif syms is not None and d["processor"] == 11:
         lines.append("  (not the ELF's process: not symbolized; --process/--title choose it)")
+    if d.get("a9l"):  # the arm9link hang dump: block, game crash area, history (format strings from the ELF)
+        lines += a9l_decode.format_dump(d["a9l"], syms.elf if syms is not None else None)
     return "\n".join(lines)
 
 

@@ -41,6 +41,11 @@ add_library(ctrdk_supervisor_client STATIC "${CMAKE_CURRENT_LIST_DIR}/supervisor
 target_include_directories(ctrdk_supervisor_client PUBLIC "${CMAKE_CURRENT_LIST_DIR}/include")
 target_compile_options(ctrdk_supervisor_client PRIVATE ${CTRDK_FLAGS})
 
+# ARM9 coprocessor link: the ARM11 client of the shared-memory channel (arm9link_proto.h). Development use only.
+add_library(ctrdk_arm9link STATIC "${CMAKE_CURRENT_LIST_DIR}/arm9link/arm9link.c")
+target_include_directories(ctrdk_arm9link PUBLIC "${CMAKE_CURRENT_LIST_DIR}/include")
+target_compile_options(ctrdk_arm9link PRIVATE ${CTRDK_FLAGS})
+
 # Start-up check and reset of a hung PICA200 (libctru only).
 add_library(ctrdk_gpureset STATIC "${CMAKE_CURRENT_LIST_DIR}/gpureset/gpureset.c")
 target_include_directories(ctrdk_gpureset PUBLIC "${CMAKE_CURRENT_LIST_DIR}/include")
