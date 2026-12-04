@@ -1422,6 +1422,7 @@ int du_recv_some(int fd, void* buf, size_t n, int timeout_ms) { return recv_some
 uint8_t* du_buf(void) { return s_buf; }
 uint32_t du_crc_update(uint32_t crc, const uint8_t* p, uint32_t n) { return crc_update(crc, p, n); }
 void devupdate_set_next_args(const char* args) { set_next(true, 0, args); }
+size_t devupdate_next_args_len(void) { return strnlen(s_next_args + ARG_PREFIX_LEN, sizeof(s_next_args) - ARG_PREFIX_LEN); }
 void du_set_next(bool self, uint64_t tid, const char* args) { set_next(self, tid, args); }
 void du_begin(bool recovery) { begin(recovery); }
 void du_hand_over(int fd, bool self, uint64_t tid, const char* args, bool recovery) {

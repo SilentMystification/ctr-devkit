@@ -27,7 +27,9 @@ static void pr_step(const char* what) {
  * chainload the new process received 0x300 zero bytes; devupdate_launch_args then reads this file and removes it).
  * An app with an exit controller calls it EARLY (before it stops the SD card, while the card is in use), because a
  * card write can take hundreds of ms: the controller's last state then only sets the chainloader (memory).
- * Returns the bytes written, or a negative value: -1 no archive, -2 no file, -3 write failed. */
+ * Returns the bytes written (positive: success), or a negative value: -1 no archive, -2 no file, -3 write failed.
+ * Hardware check 2026-12-05: it returns 106 and the card write works; the deliver argument arrives too, so the
+ * new process removes the file unread (devupdate_launch_args_file state -1). The file is only the fallback. */
 int devupdate_write_args_file(void) {
     size_t size;
     const char* args = du_next_args(&size);
