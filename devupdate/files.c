@@ -16,7 +16,8 @@
  * (put and rm answer "error 20 read-only"). A leading "@luma/" (or "@luma")
  * selects Luma3DS's exception dump folder sdmc:/luma/dumps, read-only too
  * (arm11/ and arm9/ crash_dump_*.dmp: `devupdate.py luma-dumps`). "@ctrdk/" selects
- * sdmc:/3ds/ctrdk and "@sd/" the whole SD card (any file, e.g. @sd/boot.firm), both read-only.
+ * sdmc:/3ds/ctrdk (read-only) and "@sd/" the whole SD card: get and ls anywhere (e.g. @sd/boot.firm),
+ * put and rm only under k_sd_writable (luma/payloads/, luma/watchdog_probe, cias/, 3ds/core3test/, 3ds/ctrdk/).
  * The app may serve a read-only path from memory instead (DevUpdateConfig.virtual_read, e.g. a log that is not on the card).
  */
 #include <dirent.h>
@@ -192,20 +193,35 @@ bool du_rel_ok(const char* rel) {
     return rel[n - 1] != '/';
 }
 
+#define LUMA_DUMPS_DIR "sdmc:/luma/dumps"
+#define CTRDK_DIR "sdmc:/3ds/ctrdk"
+static const char k_sd_root[] = "sdmc:"; /* "@sd/<path>": any file on the SD card, get and ls; put and rm only under k_sd_writable */
+/* "@sd/" put and rm: only these SD folders (payloads, CIAs to install, ctr-devkit tool folders) */
+static const char* const k_sd_writable[] = {"luma/payloads/", "luma/watchdog_probe", "cias/", "3ds/core3test/",
+                                            "3ds/ctrdk/"};
+static const char* s_wr_root; /* this request writes under the SD root ("@sd/" put/rm; the server thread only) */
+
+static bool sd_writable(const char* rel) {
+    for (size_t i = 0; i < sizeof(k_sd_writable) / sizeof(k_sd_writable[0]); i++) {
+        if (strncmp(rel, k_sd_writable[i], strlen(k_sd_writable[i])) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool du_files_path(char* out, size_t n, const char* rel) {
-    if (!du_files_enabled()) {
+    const char* root = s_wr_root != NULL ? s_wr_root : du_cfg()->files_dir;
+    if (s_wr_root == NULL && !du_files_enabled()) {
         return false;
     }
     if (rel[0] != '\0' && !du_rel_ok(rel)) {
         return false;
     }
-    int w = rel[0] != '\0' ? snprintf(out, n, "%s/%s", du_cfg()->files_dir, rel) : snprintf(out, n, "%s", du_cfg()->files_dir);
+    int w = rel[0] != '\0' ? snprintf(out, n, "%s/%s", root, rel) : snprintf(out, n, "%s", root);
     return w > 0 && (size_t)w < n;
 }
 
-#define LUMA_DUMPS_DIR "sdmc:/luma/dumps"
-#define CTRDK_DIR "sdmc:/3ds/ctrdk"
-static const char k_sd_root[] = "sdmc:"; /* "@sd/<path>": any file on the SD card, read-only (get, ls) */
 static bool s_ro_luma; /* this request's read-only root is s_ro_root (the server thread only) */
 static const char* s_ro_root = LUMA_DUMPS_DIR; /* LUMA_DUMPS_DIR ("@luma/") or CTRDK_DIR ("@ctrdk/") */
 
@@ -224,7 +240,9 @@ bool du_files_ro_path(char* out, size_t n, const char* rel) {
 
 void du_files_mkdirs(const char* rel_file) {
     char path[PATH_MAX_LEN];
-    du_store_mkdir(du_cfg()->files_dir);
+    if (s_wr_root == NULL) {
+        du_store_mkdir(du_cfg()->files_dir);
+    }
     for (const char* p = strchr(rel_file, '/'); p != NULL; p = strchr(p + 1, '/')) {
         char sub[PATH_MAX_LEN];
         size_t len = (size_t)(p - rel_file);
@@ -509,10 +527,24 @@ void du_cmd_files(int fd, const char* args, uint32_t size, uint32_t crc) {
         s_ro_root = CTRDK_DIR;
         rel += rel[6] == '/' ? 7 : 6;
     } else if (sd) {
+        rel += rel[3] == '/' ? 4 : 3;
+        if ((strcmp(op, "put") == 0 || strcmp(op, "rm") == 0)) {
+            if (!sd_writable(rel)) {
+                du_send_line(fd, "error 20 read-only (writable SD folders: luma/payloads/, cias/, 3ds/core3test/, 3ds/ctrdk/)");
+                return;
+            }
+            s_wr_root = k_sd_root;
+            if (strcmp(op, "put") == 0) {
+                do_put(fd, rel, size, crc);
+            } else {
+                do_rm(fd, rel);
+            }
+            s_wr_root = NULL;
+            return;
+        }
         ro = true;
         s_ro_luma = true;
         s_ro_root = k_sd_root;
-        rel += rel[3] == '/' ? 4 : 3;
     }
     if (!s_ro_luma && (ro ? !du_files_ro_enabled() : !du_files_enabled())) {
         du_send_line(fd, ro ? "error 19 this app has no read-only files folder" : "error 19 this app has no files folder");
