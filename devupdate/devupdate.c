@@ -69,7 +69,6 @@
 #define LOG_TAIL 8192
 #define THREAD_STACK 0x6000
 #define THREAD_PRIO 0x30
-#define RELAUNCH_GRACE_S 8 /* a relaunch must have ended the process this soon, or the server thread ends it */
 
 typedef DuHeader Header;
 #define CMD_PING DU_CMD_PING
@@ -110,7 +109,6 @@ static char s_next_args[DELIVER_BYTES];
 static u64 s_jump_tid;
 static bool s_jump_self = true;
 static volatile bool s_pending, s_relaunch_req;
-static volatile u64 s_relaunch_deadline; /* queue relaunches: the process must have ended by then */
 
 static void log_msg(int level, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 static void log_msg(int level, const char* fmt, ...) {
@@ -254,49 +252,25 @@ static void set_next(bool self, u64 tid, const char* args) {
     s_jump_tid = tid;
 }
 
-static void emu_write_args(void) {
-    /* Also on the console: the file is the fallback when the deliver argument arrives empty (2026-12-03, New 3DS,
-     * Luma: after a self chainload the new process received 0x300 zero bytes; devupdate_launch_args then reads this
-     * file and removes it). */
-    FILE* f = fopen(EMU_ARGS, "w");
-    if (f != NULL) {
-        /* "@<seconds>\n" first: the card's file times read 0 here, so the age comes from inside the file. */
-        fprintf(f, "@%lld\n", (long long)time(NULL));
-        fwrite(s_next_args, 1, strnlen(s_next_args, sizeof(s_next_args)), f);
-        fclose(f);
-    }
+/* devupdate_prepare_relaunch and devupdate_relaunch (the chainloader, the args file, exit()) live in exitprims.c with
+ * the library's other process-ending primitives; these accessors give them the next launch. */
+const char* du_next_args(size_t* size) {
+    *size = sizeof(s_next_args);
+    return s_next_args;
 }
+bool du_next_self(void) { return s_jump_self; }
+uint64_t du_next_tid(void) { return s_jump_tid; }
+void du_relaunch_clear(void) { s_relaunch_req = false; }
+const char* du_emu_args_path(void) { return EMU_ARGS; }
 
-void devupdate_prepare_relaunch(void) {
-    emu_write_args();
-    if (s_jump_self) {
-        aptSetChainloaderToSelf();
-    } else {
-        aptSetChainloader(s_jump_tid, MEDIATYPE_SD);
-    }
-    aptSetChainloaderArgs(s_next_args, sizeof(s_next_args), NULL);
+uint64_t devupdate_title_id(void) { return s_title_id; }
+static volatile bool s_exiting;
+/* The server finishes the request it is in (it only asks the app for an exit and returns), then its loop ends: it never
+ * ends the process. devupdate_stop joins it. */
+void devupdate_exit_begin(void) {
+    s_exiting = true;
+    s_quit = 1;
 }
-
-void devupdate_relaunch(void) {
-    s_relaunch_req = false;
-    if (envIsHomebrew() && !s_jump_self) {
-        /* Under the Homebrew Launcher: jump as FBI does; the system then
-         * closes this process (aptMainLoop returns false). */
-        u8 hmac[0x20];
-        memset(hmac, 0, sizeof(hmac));
-        Result r = APT_PrepareToDoApplicationJump(0, s_jump_tid, MEDIATYPE_SD);
-        if (R_SUCCEEDED(r)) {
-            r = APT_DoApplicationJump(s_next_args, sizeof(s_next_args), hmac);
-        }
-        log_msg(R_SUCCEEDED(r) ? 2 : 0, "devupdate: application jump to %016llx: %08lx", (unsigned long long)s_jump_tid,
-                (unsigned long)r);
-        return;
-    }
-    devupdate_prepare_relaunch();
-    devupdate_stop();
-    exit(0);
-}
-
 bool devupdate_pending(void) { return s_pending; }
 bool devupdate_relaunch_requested(void) { return s_relaunch_req; }
 bool devupdate_running(void) { return s_running; }
@@ -405,22 +379,17 @@ const char* devupdate_launch_args(void) {
 /* Recovery ends the process. The chainloader is set when relaunching. */
 static void recovery_exit(bool relaunch) __attribute__((noreturn));
 static void recovery_exit(bool relaunch) {
-    if (relaunch) {
-        devupdate_prepare_relaunch();
+    if (relaunch && s_cfg.on_recovery_exit == NULL) {
+        devupdate_prepare_relaunch(); /* an app with an exit controller sets the chainloader in its last step */
     }
     log_msg(1, "devupdate: recovery ends the process (%s)", relaunch ? "relaunch" : "exit");
     if (s_cfg.on_recovery_exit != NULL) {
         s_cfg.on_recovery_exit(relaunch, s_cfg.user);
         for (;;) {
-            svcSleepThread(1000000000LL); /* the app's exit path ends the process */
+            svcSleepThread(1000000000LL); /* the app's exit controller ends the process */
         }
     }
-    if (relaunch) {
-        aptExit();
-    }
-    svcExitProcess();
-    for (;;) {
-    }
+    du_end_process(relaunch); /* the library's fallback, for an app without an exit controller (exitprims.c) */
 }
 
 /* ---- Requests ---- */
@@ -454,8 +423,17 @@ static void resume(bool recovery) {
     s_busy = false;
 }
 
+/* One log line per blocking call of the hand-over, with the ms since its start (docs/PORT_3DS_EXIT_ROOTCAUSE.md 12:
+ * the server thread was blocked 12-13 s in here on the console and the logs did not say where). */
+static u64 s_ho_t0;
+static void ho_step(const char* step) {
+    log_msg(2, "devupdate: hand-over %s done %lu ms", step,
+            (unsigned long)((svcGetSystemTick() - s_ho_t0) / (SYSCLOCK_ARM11 / 1000u)));
+}
+
 /* After a push, a restart or a launch: hands over to the next launch. */
 static void hand_over(int fd, bool self, u64 tid, const char* args, bool recovery) {
+    s_ho_t0 = svcGetSystemTick();
     char with_from[DEVUPDATE_MAX_ARGS + 64];
     if (self && s_cfg.version != NULL && strlen(args) + strlen(s_cfg.version) + 16 < sizeof(with_from)) {
         /* the running build's stamp travels to the next launch, spaces as '_' */
@@ -467,6 +445,7 @@ static void hand_over(int fd, bool self, u64 tid, const char* args, bool recover
         args = with_from;
     }
     set_next(self, tid, args);
+    ho_step("set_next");
     /* A crash during the request moved the process into recovery mode: the app's exit path is gone (its game
      * thread crashed or hangs), so recovery's exit does the relaunch. */
     recovery = recovery || s_recovery;
@@ -486,6 +465,7 @@ static void hand_over(int fd, bool self, u64 tid, const char* args, bool recover
         recovery_exit(true);
     }
     bool now = s_cfg.on_ready != NULL ? s_cfg.on_ready(s_cfg.user) : true;
+    ho_step("on_ready");
     if (!now) {
         du_view_event(true, "", "relaunch deferred by the app");
         du_view_finish();
@@ -504,12 +484,9 @@ static void hand_over(int fd, bool self, u64 tid, const char* args, bool recover
         send_line(fd, "done");
         shutdown(fd, SHUT_RDWR);
     }
-    if (fd < 0 || s_cfg.on_relaunch != NULL) {
-        /* No state of the app may prevent an update: if the app's exit path does not end the process
-         * in time (its game thread is stuck in a load, a menu loop that does not poll), the server
-         * thread ends it. */
-        s_relaunch_deadline = svcGetSystemTick() + (u64)RELAUNCH_GRACE_S * SYSCLOCK_ARM11;
-    }
+    ho_step("reply");
+    /* No deadline here: a second thread that ends the process on a timer raced the app's own exit (docs/
+     * PORT_3DS_EXIT_ROOTCAUSE.md). The app's one exit controller owns the bound, and its last-resort guard the rest. */
     log_msg(2, "devupdate: relaunch requested (%s, args \"%s\")", self ? "this title" : "another title",
             s_next_args + ARG_PREFIX_LEN);
     if (self) {
@@ -517,13 +494,17 @@ static void hand_over(int fd, bool self, u64 tid, const char* args, bool recover
     } else {
         du_view_step("start title %016llx", (unsigned long long)tid);
     }
+    ho_step("log + view step");
     status(DEVUPDATE_PH_RELAUNCHING, 0, 0, s_next_args + ARG_PREFIX_LEN);
+    ho_step("status (updater redraw)");
     s_relaunch_req = true;
     if (s_cfg.on_relaunch != NULL) {
-        if (!(envIsHomebrew() && !s_jump_self)) {
+        if (!(envIsHomebrew() && !s_jump_self) && s_cfg.on_exit_request == NULL) {
             devupdate_prepare_relaunch(); /* the app's exit() then runs aptExit, which chainloads */
-        }
+            ho_step("prepare_relaunch (args file, chainloader)");
+        } /* an app with on_exit_request sets the chainloader in its exit controller's last state */
         s_cfg.on_relaunch(s_cfg.user);
+        ho_step("on_relaunch");
     }
 }
 
@@ -994,22 +975,15 @@ static void do_reboot(int fd) {
     }
     send_line(fd, "ok rebooting into %016llx (NS_RebootToTitle; the console is gone for about 40 s)",
               (unsigned long long)s_title_id);
-    Result r = nsInit();
-    if (R_SUCCEEDED(r)) {
-        r = NS_RebootToTitle(MEDIATYPE_SD, s_title_id, 0);
-        nsExit();
+    if (s_cfg.on_exit_request != NULL) {
+        /* The app's exit controller does it: GPU idle or reset and released first, then NS_RebootToTitle in its last
+         * state (devupdate_reboot_own_title, exitprims.c). This thread only asks. */
+        s_cfg.on_exit_request(DEVUPDATE_EXIT_REBOOT, false, s_cfg.user);
+        for (;;) {
+            svcSleepThread(1000000000LL);
+        }
     }
-    log_msg(0, "devupdate: NS_RebootToTitle: %08lx", (unsigned long)r);
-    if (R_SUCCEEDED(r)) {
-        svcSleepThread(15000000000LL);
-        log_msg(0, "devupdate: still alive 15 s after NS_RebootToTitle");
-    }
-    Result h = APT_HardwareResetAsync(); /* comes back at the HOME Menu */
-    log_msg(0, "devupdate: APT_HardwareResetAsync: %08lx (back at HOME, not in the app)", (unsigned long)h);
-    if (R_SUCCEEDED(h)) {
-        svcSleepThread(15000000000LL);
-    }
-    send_line(fd, "error 31 reboot failed: ns=%08lx apt=%08lx", (unsigned long)r, (unsigned long)h);
+    du_reboot_fallback(fd, s_title_id); /* the library's own sequence (exitprims.c): no app controller */
 }
 
 static void handle_client(int fd, bool recovery, const char* peer) {
@@ -1118,36 +1092,45 @@ static void handle_client(int fd, bool recovery, const char* peer) {
 
 /* ---- Threads ---- */
 
+/* Where the server thread is, for the exit record when its join times out. */
+static const char* volatile s_srv_stage = "-";
+
 static void serve(bool recovery) {
     for (;;) {
         if (s_quit || (!recovery && s_recovery)) {
             return;
         }
+        s_srv_stage = "queue tick";
         if (!recovery) {
             du_queue_tick();
-            if (s_relaunch_deadline != 0 && svcGetSystemTick() > s_relaunch_deadline) {
-                s_relaunch_deadline = 0;
-                log_msg(0, "devupdate: the relaunch did not end the process in %d s; ending it", RELAUNCH_GRACE_S);
-                recovery_exit(true);
-            }
         }
         if (s_reopen && !recovery) {
             s_reopen = 0;
             close_listener();
         }
         if (s_listen < 0 && !open_listener()) {
-            svcSleepThread(1000000000LL);
+            for (int i = 0; i < 10 && !s_quit; i++) {
+                svcSleepThread(100000000LL); /* slices: a stop does not wait a whole second */
+            }
             continue;
         }
         if (s_paused && !recovery) {
             svcSleepThread(100000000LL); /* HOME Menu or sleep: no new requests */
             continue;
         }
+        if (s_exiting) {
+            svcSleepThread(50000000LL); /* the app's exit controller runs: no new request, and this thread never ends the process */
+            continue;
+        }
         struct pollfd p = {s_listen, POLLIN, 0};
-        int r = poll(&p, 1, 500);
+        s_srv_stage = "poll";
+        int r = poll(&p, 1, 200); /* short: the exit's stop is seen within 200 ms */
+        s_srv_stage = "after poll";
         if (r < 0) {
             close_listener();
-            svcSleepThread(1000000000LL);
+            for (int i = 0; i < 10 && !s_quit; i++) {
+                svcSleepThread(100000000LL);
+            }
             continue;
         }
         if (r == 0 || !(p.revents & POLLIN)) {
@@ -1339,29 +1322,65 @@ int32_t devupdate_start(const DevUpdateConfig* cfg) {
     return 0;
 }
 
+/* The call devupdate_stop is in (a console exit lost 15 s here, build #1248): read by the exit record. */
+static const char* volatile s_stop_stage = "-";
+const char* devupdate_stop_stage(void) {
+    static char s_buf[96];
+    snprintf(s_buf, sizeof(s_buf), "%s (server in \"%s\")", s_stop_stage, s_srv_stage);
+    return s_buf;
+}
+
 void devupdate_stop(void) {
     if (!s_running) {
         return;
     }
+    u64 t0 = svcGetSystemTick();
+#define STOP_STEP(name)                                                                                              \
+    do {                                                                                                             \
+        log_msg(2, "devupdate: stop %s done %lu ms", (name), (unsigned long)((svcGetSystemTick() - t0) / (SYSCLOCK_ARM11 / 1000u))); \
+        s_stop_stage = (name);                                                                                       \
+    } while (0)
     s_running = false;
     s_quit = 1;
-    if (s_server != NULL && threadGetCurrent() != s_server) {
-        threadJoin(s_server, 2000000000ULL);
+    /* In the app's exit (s_exiting) the threads are not waited for: the server may sit in a soc poll that does not return
+     * for seconds (a console exit lost 15 s here, build #1248), and it never touches the GPU or GSP. The listener is
+     * closed first (that wakes a poll), then a short join; a thread that stays is left (the process ends in the next
+     * state). Outside an exit the old bounds stay. */
+    const u64 join_server = s_exiting ? 100000000ULL : 2000000000ULL;
+    const u64 join_recovery = s_exiting ? 100000000ULL : 1000000000ULL;
+    s_stop_stage = "close listener";
+    if (s_exiting) {
+        close_listener();
+        STOP_STEP("close listener");
     }
+    s_stop_stage = "join server";
+    if (s_server != NULL && threadGetCurrent() != s_server) {
+        threadJoin(s_server, join_server);
+    }
+    STOP_STEP("join server");
+    s_stop_stage = "join recovery";
     LightEvent_Signal(&s_recovery_ev);
     if (s_recovery_thread != NULL && threadGetCurrent() != s_recovery_thread) {
-        threadJoin(s_recovery_thread, 1000000000ULL);
+        threadJoin(s_recovery_thread, join_recovery);
     }
+    STOP_STEP("join recovery");
+    s_stop_stage = "close listener";
     close_listener();
+    STOP_STEP("close listener");
     aptUnhook(&s_cookie);
+    s_stop_stage = "socExit";
     if (s_own_soc) {
         socExit();
         s_own_soc = false;
     }
+    STOP_STEP("socExit");
+    s_stop_stage = "amExit";
     if (s_am_ok) {
         amExit();
         s_am_ok = false;
     }
+    STOP_STEP("amExit");
+#undef STOP_STEP
 }
 
 /* ---- Shared with files.c and queue.c ---- */

@@ -1,0 +1,118 @@
+/* ctr-devkit devupdate: the library's process-ending and system-transition primitives, in one file
+ * (tools/port3ds/lint_sanity.py rule "exitprim" allows them here and in the app's exit controller only).
+ * An app with an exit controller (DevUpdateConfig.on_exit_request, on_recovery_exit) calls the public ones from its
+ * controller's last state (devupdate_prepare_relaunch, devupdate_reboot_own_title); the du_* fallbacks run only for
+ * an app without one.
+ *
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) the ctr-devkit authors
+ */
+#include <3ds.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "ctrdk/devupdate.h"
+#include "internal.h"
+
+static u64 s_pr_t0;
+static void pr_step(const char* what) {
+    du_log(2, "devupdate: prepare_relaunch %s %lu ms", what,
+           (unsigned long)((svcGetSystemTick() - s_pr_t0) / (SYSCLOCK_ARM11 / 1000u)));
+}
+
+static void emu_write_args(void) {
+    /* Also on the console: the file is the fallback when the deliver argument arrives empty (2026-12-03, New 3DS,
+     * Luma: after a self chainload the new process received 0x300 zero bytes; devupdate_launch_args then reads this
+     * file and removes it). */
+    size_t size;
+    const char* args = du_next_args(&size);
+    FILE* f = fopen(du_emu_args_path(), "w");
+    if (f != NULL) {
+        /* "@<seconds>\n" first: the card's file times read 0 here, so the age comes from inside the file. */
+        fprintf(f, "@%lld\n", (long long)time(NULL));
+        fwrite(args, 1, strnlen(args, size), f);
+        fclose(f);
+    }
+}
+
+/* Sets the chainloader and its arguments for the next launch (the target set by the request). */
+void devupdate_prepare_relaunch(void) {
+    s_pr_t0 = svcGetSystemTick();
+    emu_write_args();
+    pr_step("args file written");
+    size_t size;
+    const char* args = du_next_args(&size);
+    if (du_next_self()) {
+        aptSetChainloaderToSelf();
+    } else {
+        aptSetChainloader(du_next_tid(), MEDIATYPE_SD);
+    }
+    aptSetChainloaderArgs(args, size, NULL);
+    pr_step("chainloader set");
+}
+
+/* An app without an exit controller: the chainloader, then exit(0) (or the Homebrew Launcher's application jump). */
+void devupdate_relaunch(void) {
+    du_relaunch_clear();
+    if (envIsHomebrew() && !du_next_self()) {
+        /* Under the Homebrew Launcher: jump as FBI does; the system then closes this process (aptMainLoop returns
+         * false). */
+        u8 hmac[0x20];
+        memset(hmac, 0, sizeof(hmac));
+        size_t size;
+        const char* args = du_next_args(&size);
+        Result r = APT_PrepareToDoApplicationJump(0, du_next_tid(), MEDIATYPE_SD);
+        if (R_SUCCEEDED(r)) {
+            r = APT_DoApplicationJump(args, size, hmac);
+        }
+        du_log(R_SUCCEEDED(r) ? 2 : 0, "devupdate: application jump to %016llx: %08lx", (unsigned long long)du_next_tid(),
+               (unsigned long)r);
+        return;
+    }
+    devupdate_prepare_relaunch();
+    devupdate_stop();
+    exit(0);
+}
+
+/* Recovery mode without an app exit hook: aptExit when relaunching (the chainloader), then the end. */
+void du_end_process(bool relaunch) {
+    if (relaunch) {
+        aptExit();
+    }
+    svcExitProcess();
+    for (;;) {
+    }
+}
+
+/* The controller's last state for DEVUPDATE_EXIT_REBOOT: NS_RebootToTitle(SD, own title). The caller has made the GPU
+ * idle or reset and released it. Returns the result (the console is gone about 40 s after success). */
+int32_t devupdate_reboot_own_title(uint64_t title_id) {
+    Result r = nsInit();
+    if (R_SUCCEEDED(r)) {
+        r = NS_RebootToTitle(MEDIATYPE_SD, title_id, 0);
+        nsExit();
+    }
+    return r;
+}
+
+/* The second step of the old reboot ladder, for the controller when the first failed. */
+int32_t devupdate_hardware_reset(void) { return APT_HardwareResetAsync(); }
+
+/* The library's own reboot sequence for an app without an exit controller: NS_RebootToTitle, then after 15 s
+ * APT_HardwareResetAsync. Returns only on failure. */
+void du_reboot_fallback(int fd, uint64_t title_id) {
+    Result r = devupdate_reboot_own_title(title_id);
+    du_log(0, "devupdate: NS_RebootToTitle: %08lx", (unsigned long)r);
+    if (R_SUCCEEDED(r)) {
+        svcSleepThread(15000000000LL);
+        du_log(0, "devupdate: still alive 15 s after NS_RebootToTitle");
+    }
+    Result h = devupdate_hardware_reset(); /* comes back at the HOME Menu */
+    du_log(0, "devupdate: APT_HardwareResetAsync: %08lx (back at HOME, not in the app)", (unsigned long)h);
+    if (R_SUCCEEDED(h)) {
+        svcSleepThread(15000000000LL);
+    }
+    du_send_line(fd, "error 31 reboot failed: ns=%08lx apt=%08lx", (unsigned long)r, (unsigned long)h);
+}

@@ -28,6 +28,15 @@ void du_set_next(bool self, uint64_t tid, const char* args);
 void du_begin(bool recovery);
 void du_hand_over(int fd, bool self, uint64_t tid, const char* args, bool recovery); /* fd < 0: no replies */
 void du_recovery_exit(bool relaunch) __attribute__((noreturn));
+/* The next launch, for exitprims.c (which holds the chainloader calls). */
+const char* du_next_args(size_t* size);
+bool du_next_self(void);
+uint64_t du_next_tid(void);
+void du_relaunch_clear(void);
+const char* du_emu_args_path(void);
+/* exitprims.c: the library's fallbacks for an app without an exit controller. */
+void du_end_process(bool relaunch) __attribute__((noreturn));
+void du_reboot_fallback(int fd, uint64_t title_id);
 bool du_relaunch_requested(void); /* the relaunch of this title is under way */
 
 void du_notify(int phase, uint32_t done, uint32_t total, const char* text); /* on_status */
