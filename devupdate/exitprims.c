@@ -22,26 +22,49 @@ static void pr_step(const char* what) {
            (unsigned long)((svcGetSystemTick() - s_pr_t0) / (SYSCLOCK_ARM11 / 1000u)));
 }
 
-static void emu_write_args(void) {
-    /* Also on the console: the file is the fallback when the deliver argument arrives empty (2026-12-03, New 3DS,
-     * Luma: after a self chainload the new process received 0x300 zero bytes; devupdate_launch_args then reads this
-     * file and removes it). */
+/* The next launch's argument file, written with the raw FS calls (no stdio: no libc lock, no devoptab state; one IPC
+ * call each). It is the fallback when the deliver argument arrives empty (2026-12-03, New 3DS, Luma: after a self
+ * chainload the new process received 0x300 zero bytes; devupdate_launch_args then reads this file and removes it).
+ * An app with an exit controller calls it EARLY (before it stops the SD card, while the card is in use), because a
+ * card write can take hundreds of ms: the controller's last state then only sets the chainloader (memory).
+ * Returns the bytes written, or a negative value: -1 no archive, -2 no file, -3 write failed. */
+int devupdate_write_args_file(void) {
     size_t size;
     const char* args = du_next_args(&size);
-    FILE* f = fopen(du_emu_args_path(), "w");
-    if (f != NULL) {
-        /* "@<seconds>\n" first: the card's file times read 0 here, so the age comes from inside the file. */
-        fprintf(f, "@%lld\n", (long long)time(NULL));
-        fwrite(args, 1, strnlen(args, size), f);
-        fclose(f);
+    const char* path = du_emu_args_path();
+    if (strncmp(path, "sdmc:", 5) == 0) {
+        path += 5;
     }
+    /* "@<seconds>\n" first: the card's file times read 0 here, so the age comes from inside the file. */
+    char buf[1024 + 40];
+    int n = snprintf(buf, sizeof(buf), "@%lld\n", (long long)time(NULL));
+    size_t al = strnlen(args, size);
+    if (n < 0 || (size_t)n + al > sizeof(buf)) {
+        return -3;
+    }
+    memcpy(buf + n, args, al);
+    n += (int)al;
+    FS_Archive ar;
+    if (R_FAILED(FSUSER_OpenArchive(&ar, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, "")))) {
+        return -1;
+    }
+    int rc = -2;
+    Handle fh;
+    if (R_SUCCEEDED(FSUSER_OpenFile(&fh, ar, fsMakePath(PATH_ASCII, path), FS_OPEN_WRITE | FS_OPEN_CREATE, 0))) {
+        u32 written = 0;
+        rc = -3;
+        if (R_SUCCEEDED(FSFILE_SetSize(fh, (u64)n)) &&
+            R_SUCCEEDED(FSFILE_Write(fh, &written, 0, buf, (u32)n, FS_WRITE_FLUSH)) && written == (u32)n) {
+            rc = n;
+        }
+        FSFILE_Close(fh);
+    }
+    FSUSER_CloseArchive(ar);
+    return rc;
 }
 
-/* Sets the chainloader and its arguments for the next launch (the target set by the request). */
-void devupdate_prepare_relaunch(void) {
-    s_pr_t0 = svcGetSystemTick();
-    emu_write_args();
-    pr_step("args file written");
+/* Sets the chainloader and its arguments for the next launch (the target set by the request). Memory only: no I/O. */
+void devupdate_set_chainloader(void) {
     size_t size;
     const char* args = du_next_args(&size);
     if (du_next_self()) {
@@ -50,6 +73,15 @@ void devupdate_prepare_relaunch(void) {
         aptSetChainloader(du_next_tid(), MEDIATYPE_SD);
     }
     aptSetChainloaderArgs(args, size, NULL);
+}
+
+/* The args file and the chainloader (an app without an exit controller; one with a controller calls the two parts). */
+void devupdate_prepare_relaunch(void) {
+    s_pr_t0 = svcGetSystemTick();
+    int n = devupdate_write_args_file();
+    du_log(2, "devupdate: prepare_relaunch args file %d bytes %lu ms", n,
+           (unsigned long)((svcGetSystemTick() - s_pr_t0) / (SYSCLOCK_ARM11 / 1000u)));
+    devupdate_set_chainloader();
     pr_step("chainloader set");
 }
 

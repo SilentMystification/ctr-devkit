@@ -286,6 +286,11 @@ void devupdate_relaunch(void);
 /* Sets the chainloader for the pending relaunch without exiting, for apps
  * with their own exit path. */
 void devupdate_prepare_relaunch(void);
+/* The two halves of devupdate_prepare_relaunch, for an exit controller. The first writes the next launch's argument
+ * file with raw FS calls (card I/O: call it before the card is stopped; bytes written, or negative on failure); the
+ * second sets the chainloader and its arguments (memory only, no I/O). */
+int devupdate_write_args_file(void);
+void devupdate_set_chainloader(void);
 /* The switch text the next launch of this title gets (as for a restart), for an app that
  * relaunches itself without a PC: set it, then devupdate_prepare_relaunch() and exit. */
 void devupdate_set_next_args(const char* args);
