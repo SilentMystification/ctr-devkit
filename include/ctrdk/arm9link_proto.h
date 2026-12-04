@@ -9,6 +9,10 @@
  * - The game cleans its data cache (L1 + L2) for every range it wrote before the ARM9 may read it; the ARM9
  *   invalidates its D-cache lines for a range before it reads it and cleans its writes.
  * - Ring indexes are free-running u32 byte counts; size is a power of two; a record never wraps (padding record).
+ *   Writers round every record (and so every PAD) up to 8 bytes, so a gap at the ring end is 0 or >= 8 bytes;
+ *   a reader treats a gap under 8 bytes as padding (defensive).
+ * - Fields that the other side writes may share a cache line with own fields: each side keeps its own written
+ *   values privately and rewrites its mirror in the block; it never reads its own fields back from the block.
  * - Pure C99, no libctru types: the ARM9 build includes this file too.
  */
 #ifndef CTRDK_ARM9LINK_PROTO_H
