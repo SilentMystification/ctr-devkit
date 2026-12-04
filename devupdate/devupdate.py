@@ -650,6 +650,10 @@ def ftp_path(args, remote):
         raise RuntimeError(f"bad remote path {remote!r}")
     if remote.startswith("@luma/"):
         base, rel = "/luma/dumps", remote[6:]
+    elif remote.startswith("@ctrdk/"):
+        base, rel = "/3ds/ctrdk", remote[7:]
+    elif remote.startswith("@sd/") or remote == "@sd":
+        base, rel = "/", remote[4:]
     elif remote.startswith("@/") or remote == "@":
         base, rel = args.ftp_game_dir, remote[2:]
     else:

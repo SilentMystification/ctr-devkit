@@ -15,7 +15,8 @@
  * A leading "@/" selects the read-only files_ro_dir instead: only get and ls
  * (put and rm answer "error 20 read-only"). A leading "@luma/" (or "@luma")
  * selects Luma3DS's exception dump folder sdmc:/luma/dumps, read-only too
- * (arm11/ and arm9/ crash_dump_*.dmp: `devupdate.py luma-dumps`).
+ * (arm11/ and arm9/ crash_dump_*.dmp: `devupdate.py luma-dumps`). "@ctrdk/" selects
+ * sdmc:/3ds/ctrdk and "@sd/" the whole SD card (any file, e.g. @sd/boot.firm), both read-only.
  * The app may serve a read-only path from memory instead (DevUpdateConfig.virtual_read, e.g. a log that is not on the card).
  */
 #include <dirent.h>
@@ -204,6 +205,7 @@ bool du_files_path(char* out, size_t n, const char* rel) {
 
 #define LUMA_DUMPS_DIR "sdmc:/luma/dumps"
 #define CTRDK_DIR "sdmc:/3ds/ctrdk"
+static const char k_sd_root[] = "sdmc:"; /* "@sd/<path>": any file on the SD card, read-only (get, ls) */
 static bool s_ro_luma; /* this request's read-only root is s_ro_root (the server thread only) */
 static const char* s_ro_root = LUMA_DUMPS_DIR; /* LUMA_DUMPS_DIR ("@luma/") or CTRDK_DIR ("@ctrdk/") */
 
@@ -215,7 +217,8 @@ bool du_files_ro_path(char* out, size_t n, const char* rel) {
     if (rel[0] != '\0' && !du_rel_ok(rel)) {
         return false;
     }
-    int w = rel[0] != '\0' ? snprintf(out, n, "%s/%s", root, rel) : snprintf(out, n, "%s", root);
+    int w = rel[0] != '\0' ? snprintf(out, n, "%s/%s", root, rel)
+                            : snprintf(out, n, root == k_sd_root ? "%s/" : "%s", root);
     return w > 0 && (size_t)w < n;
 }
 
@@ -493,6 +496,7 @@ void du_cmd_files(int fd, const char* args, uint32_t size, uint32_t crc) {
     bool ro = rel[0] == '@' && rel[1] == '/'; /* "@/<path>": files_ro_dir */
     s_ro_luma = strncmp(rel, "@luma/", 6) == 0 || strcmp(rel, "@luma") == 0; /* Luma3DS's dumps, read-only */
     bool ctrdk = strncmp(rel, "@ctrdk/", 7) == 0 || strcmp(rel, "@ctrdk") == 0; /* the supervisor's folder, read-only */
+    bool sd = strncmp(rel, "@sd/", 4) == 0 || strcmp(rel, "@sd") == 0; /* the whole SD card, read-only */
     if (ro) {
         rel += 2;
     } else if (s_ro_luma) {
@@ -504,6 +508,11 @@ void du_cmd_files(int fd, const char* args, uint32_t size, uint32_t crc) {
         s_ro_luma = true;
         s_ro_root = CTRDK_DIR;
         rel += rel[6] == '/' ? 7 : 6;
+    } else if (sd) {
+        ro = true;
+        s_ro_luma = true;
+        s_ro_root = k_sd_root;
+        rel += rel[3] == '/' ? 4 : 3;
     }
     if (!s_ro_luma && (ro ? !du_files_ro_enabled() : !du_files_enabled())) {
         du_send_line(fd, ro ? "error 19 this app has no read-only files folder" : "error 19 this app has no files folder");
