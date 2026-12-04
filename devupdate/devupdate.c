@@ -265,7 +265,12 @@ const char* du_emu_args_path(void) { return EMU_ARGS; }
 
 uint64_t devupdate_title_id(void) { return s_title_id; }
 static volatile bool s_exiting;
-void devupdate_exit_begin(void) { s_exiting = true; }
+/* The server finishes the request it is in (it only asks the app for an exit and returns), then its loop ends: it never
+ * ends the process. devupdate_stop joins it. */
+void devupdate_exit_begin(void) {
+    s_exiting = true;
+    s_quit = 1;
+}
 bool devupdate_pending(void) { return s_pending; }
 bool devupdate_relaunch_requested(void) { return s_relaunch_req; }
 bool devupdate_running(void) { return s_running; }
@@ -1087,11 +1092,15 @@ static void handle_client(int fd, bool recovery, const char* peer) {
 
 /* ---- Threads ---- */
 
+/* Where the server thread is, for the exit record when its join times out. */
+static const char* volatile s_srv_stage = "-";
+
 static void serve(bool recovery) {
     for (;;) {
         if (s_quit || (!recovery && s_recovery)) {
             return;
         }
+        s_srv_stage = "queue tick";
         if (!recovery) {
             du_queue_tick();
         }
@@ -1100,7 +1109,9 @@ static void serve(bool recovery) {
             close_listener();
         }
         if (s_listen < 0 && !open_listener()) {
-            svcSleepThread(1000000000LL);
+            for (int i = 0; i < 10 && !s_quit; i++) {
+                svcSleepThread(100000000LL); /* slices: a stop does not wait a whole second */
+            }
             continue;
         }
         if (s_paused && !recovery) {
@@ -1112,10 +1123,14 @@ static void serve(bool recovery) {
             continue;
         }
         struct pollfd p = {s_listen, POLLIN, 0};
-        int r = poll(&p, 1, 500);
+        s_srv_stage = "poll";
+        int r = poll(&p, 1, 200); /* short: the exit's stop is seen within 200 ms */
+        s_srv_stage = "after poll";
         if (r < 0) {
             close_listener();
-            svcSleepThread(1000000000LL);
+            for (int i = 0; i < 10 && !s_quit; i++) {
+                svcSleepThread(100000000LL);
+            }
             continue;
         }
         if (r == 0 || !(p.revents & POLLIN)) {
@@ -1309,7 +1324,11 @@ int32_t devupdate_start(const DevUpdateConfig* cfg) {
 
 /* The call devupdate_stop is in (a console exit lost 15 s here, build #1248): read by the exit record. */
 static const char* volatile s_stop_stage = "-";
-const char* devupdate_stop_stage(void) { return s_stop_stage; }
+const char* devupdate_stop_stage(void) {
+    static char s_buf[96];
+    snprintf(s_buf, sizeof(s_buf), "%s (server in \"%s\")", s_stop_stage, s_srv_stage);
+    return s_buf;
+}
 
 void devupdate_stop(void) {
     if (!s_running) {
@@ -1323,15 +1342,26 @@ void devupdate_stop(void) {
     } while (0)
     s_running = false;
     s_quit = 1;
+    /* In the app's exit (s_exiting) the threads are not waited for: the server may sit in a soc poll that does not return
+     * for seconds (a console exit lost 15 s here, build #1248), and it never touches the GPU or GSP. The listener is
+     * closed first (that wakes a poll), then a short join; a thread that stays is left (the process ends in the next
+     * state). Outside an exit the old bounds stay. */
+    const u64 join_server = s_exiting ? 100000000ULL : 2000000000ULL;
+    const u64 join_recovery = s_exiting ? 100000000ULL : 1000000000ULL;
+    s_stop_stage = "close listener";
+    if (s_exiting) {
+        close_listener();
+        STOP_STEP("close listener");
+    }
     s_stop_stage = "join server";
     if (s_server != NULL && threadGetCurrent() != s_server) {
-        threadJoin(s_server, 2000000000ULL);
+        threadJoin(s_server, join_server);
     }
     STOP_STEP("join server");
     s_stop_stage = "join recovery";
     LightEvent_Signal(&s_recovery_ev);
     if (s_recovery_thread != NULL && threadGetCurrent() != s_recovery_thread) {
-        threadJoin(s_recovery_thread, 1000000000ULL);
+        threadJoin(s_recovery_thread, join_recovery);
     }
     STOP_STEP("join recovery");
     s_stop_stage = "close listener";

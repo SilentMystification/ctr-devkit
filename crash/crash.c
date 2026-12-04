@@ -1281,9 +1281,9 @@ void crash_start(void) {
         }
     }
     if (s_guard_thread == NULL) {
-        s_guard_thread = threadCreate(guard_main, NULL, 12 * 1024, 0x1A, 1, false);
+        s_guard_thread = threadCreate(guard_main, NULL, 16 * 1024, 0x1A, 1, false);
         if (s_guard_thread == NULL) {
-            s_guard_thread = threadCreate(guard_main, NULL, 12 * 1024, 0x1A, 0, false);
+            s_guard_thread = threadCreate(guard_main, NULL, 16 * 1024, 0x1A, 0, false);
         }
     }
     log_msg(2, "watchdog: %d s, monitor thread %s, guard thread %s", s_cfg.watchdog_seconds,

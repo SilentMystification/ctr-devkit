@@ -134,7 +134,7 @@ typedef struct {
      * for apps without a controller). */
     void (*on_exit_request)(int why, void* user);
     /* The guard (crash_guard_arm) expired: the controller is stuck. The app's last-resort exit (reset guarded and
-     * bounded, gfxExit bounded, aptExit bounded, then the process ends). Called on the guard thread (12 KiB stack).
+     * bounded, gfxExit bounded, aptExit bounded, then the process ends). Called on the guard thread (16 KiB stack).
      * NULL: the library ends the process. */
     void (*on_guard_expired)(const char* what, void* user);
     /* Clock of the library's deadlines (guard, report, exit), in ms. NULL: the uptime. An app gives its owned-time
