@@ -39,6 +39,7 @@
 #include "sv_internal.h"
 
 #define WD_STACK 0x4000
+#define JOB_STACK 0x3000 /* helper threads run stdio (fopen, fprintf): 0x2000 was too near */
 #define WD_PRIO 0x2E /* above the server (0x30) and just above the heartbeat service (0x2F) */
 #define WD_CORE 3    /* New 3DS: a BASE process may create threads there; falls back to the default core */
 #define TICK_NS 1000000000LL
@@ -88,17 +89,21 @@ typedef struct {
     void (*fn)(void*);
     void* arg;
     Handle ev;
-    volatile int busy, abandoned;
+    int slot;              /* the exception-stack slot (SV_GUARD_JOB0 + index), fixed per job */
+    volatile int busy;
+    int closer;            /* atomic: the second of {job end, waiter give-up} closes the event */
 } Job;
-static Job s_jobs[8];
+static Job s_jobs[SV_GUARD_JOBS];
 static LightLock s_job_lock = 1;
 
 static void job_main(void* p) {
     Job* j = p;
-    sv_guard_thread(8);
+    sv_guard_thread(j->slot);
     j->fn(j->arg);
     svcSignalEvent(j->ev);
-    if (j->abandoned) {
+    /* If the waiter gave up first (closer already 1), nobody else will close the event: this thread does.
+     * Otherwise the waiter closes it (success path, or its own give-up path when it comes second). */
+    if (__atomic_exchange_n(&j->closer, 1, __ATOMIC_ACQ_REL) == 1) {
         svcCloseHandle(j->ev);
     }
     j->busy = 0;
@@ -112,6 +117,7 @@ static bool bounded(void (*fn)(void*), void* arg, unsigned ms) {
     for (size_t i = 0; i < sizeof(s_jobs) / sizeof(s_jobs[0]); i++) {
         if (!s_jobs[i].busy) {
             j = &s_jobs[i];
+            j->slot = SV_GUARD_JOB0 + (int)i;
             j->busy = 1;
             break;
         }
@@ -122,12 +128,12 @@ static bool bounded(void (*fn)(void*), void* arg, unsigned ms) {
     }
     j->fn = fn;
     j->arg = arg;
-    j->abandoned = 0;
+    __atomic_store_n(&j->closer, 0, __ATOMIC_RELEASE);
     if (R_FAILED(svcCreateEvent(&j->ev, RESET_ONESHOT))) {
         j->busy = 0;
         return false;
     }
-    if (threadCreate(job_main, j, 0x2000, 0x31, -2, true) == NULL) {
+    if (threadCreate(job_main, j, JOB_STACK, 0x31, -2, true) == NULL) {
         svcCloseHandle(j->ev);
         j->busy = 0;
         return false;
@@ -136,7 +142,10 @@ static bool bounded(void (*fn)(void*), void* arg, unsigned ms) {
         svcCloseHandle(j->ev);
         return true;
     }
-    j->abandoned = 1;
+    /* Gave up. If the job ended in the meantime (closer already 1) the event is ours to close; else the job closes it. */
+    if (__atomic_exchange_n(&j->closer, 1, __ATOMIC_ACQ_REL) == 1) {
+        svcCloseHandle(j->ev);
+    }
     return false;
 }
 
@@ -367,11 +376,12 @@ typedef struct {
 } StepArg;
 static StepArg s_step;
 
-/* APT:A command 0x4E, own IPC: libctru's APT_HardwareResetAsync needs aptInit's session, which a system
- * module does not have. */
-static Result apt_reset_async(void) {
+/* APT command 0x4E (HardwareResetAsync), own IPC: libctru's APT_HardwareResetAsync needs aptInit's session, which a
+ * system module does not have. libctru sends it on APT:S; we try APT:A first (the service the rsf lists) and APT:S as the
+ * fallback, and report the first success or the last failure. */
+static Result apt_reset_async_on(const char* name) {
     Handle h = 0;
-    Result r = srvGetServiceHandle(&h, "APT:A");
+    Result r = srvGetServiceHandle(&h, name);
     if (R_FAILED(r)) {
         return r;
     }
@@ -382,6 +392,15 @@ static Result apt_reset_async(void) {
         r = (Result)c[1];
     }
     svcCloseHandle(h);
+    return r;
+}
+
+static Result apt_reset_async(void) {
+    Result r = apt_reset_async_on("APT:A");
+    if (R_FAILED(r)) {
+        sv_log("supervisor: wd: APT:A reset rc=%08lx, trying APT:S", (unsigned long)r);
+        r = apt_reset_async_on("APT:S");
+    }
     return r;
 }
 
@@ -465,8 +484,9 @@ static void ladder(uint64_t tid, const char* why) {
         if (step == SV_STEP_NONE) {
             break;
         }
-        crumb("ladder", "step %d %s (counter %s, resume=%d)", step, sv_step_name(step), s_rb.wrote ? "written" : "not written",
-              s_resume);
+        crumb("ladder", "step %d %s%s (counter %s, resume=%d)", step, sv_step_name(step),
+              step == SV_STEP_KERNEL ? " (untested: its effect on hardware is not verified)" : "",
+              s_rb.wrote ? "written" : "not written", s_resume);
         Result rc = -1;
         bool in_time = true;
         if (step == SV_STEP_KERNEL) {
@@ -556,6 +576,15 @@ static void tick(void) {
         return;
     }
     uint64_t now = now_ms();
+    LightLock_Lock(&s_wl);
+    bool gap = sv_wd_gap(&s_w, now);
+    LightLock_Unlock(&s_wl);
+    if (gap) {
+        /* The module did not run for over SV_TICK_GAP_MS: the console slept (this module is not runnable in sleep) or
+         * something froze it. The frame timer restarted; the game gets a full limit to move. No action this tick. */
+        sv_log("supervisor: watchdog: tick gap, timer restarted (sleep?)");
+        return;
+    }
     if (!sv_wd_due(&w, now) && !w.relaunch_on_exit) {
         return; /* fresh: no process list needed */
     }
@@ -573,8 +602,16 @@ static void tick(void) {
     uint64_t stale = sv_wd_stale_ms(&s_w, now);
     int act = sv_wd_tick(&s_w, st, now);
     w = s_w;
+    if (s_w.gave_up) {
+        s_w.gave_up = false;
+    }
     LightLock_Unlock(&s_wl);
-    if (act == SV_WD_RELAUNCH) {
+    if (w.gave_up) {
+        crumb("disarmed", "game stopped and %lu of %lu relaunches spent: watchdog disarmed, no reboot for a stopped game",
+              (unsigned long)w.relaunches, (unsigned long)w.max_relaunches);
+        sv_server_note("watchdog: game gone, relaunches spent (disarmed)");
+        sv_hb_set_watch(0);
+    } else if (act == SV_WD_RELAUNCH) {
         crumb("relaunch", "no heartbeat change for %llu ms, state %s: relaunch %lu of %lu", (unsigned long long)stale,
               st == SV_GAME_STOPPED ? "stopped" : st == SV_GAME_RUNNING ? "running" : "unknown", (unsigned long)w.relaunches,
               (unsigned long)w.max_relaunches);
@@ -623,6 +660,23 @@ static void wd_main(void* arg) {
     }
 }
 
+static u8 s_probe_stack[0x200] __attribute__((aligned(8)));
+static void probe_entry(void* arg) {
+    (void)arg;
+    svcExitThread();
+}
+
+/* The kernel's result for a thread on `core` (0 = allowed). The probe thread only exits. */
+static Result probe_core(int core, int prio) {
+    Handle h = 0;
+    Result r = svcCreateThread(&h, probe_entry, 0, (u32*)(s_probe_stack + sizeof(s_probe_stack)), prio, core);
+    if (R_SUCCEEDED(r)) {
+        svcWaitSynchronization(h, 200000000LL);
+        svcCloseHandle(h);
+    }
+    return r;
+}
+
 static void ensure_thread(void) {
     if (s_thread != NULL || !s_inited) {
         return;
@@ -638,10 +692,20 @@ static void ensure_thread(void) {
     if (R_FAILED(svcCreateEvent(&s_quit_ev, RESET_ONESHOT))) {
         return;
     }
-    s_core_rc = 0;
-    s_thread = threadCreate(wd_main, NULL, WD_STACK, WD_PRIO, WD_CORE, false);
+    /* libctru's threadCreate returns only NULL on failure. To log the kernel's real answer for core 3 a tiny raw thread
+     * (no libc, no TLS use: it only exits) is made first with svcCreateThread on that core. Its result is s_core_rc
+     * (0 = core 3 allowed). The rsf's AffinityMask (2) is not changed: the kernel's rule for core 2 and 3 on the New 3DS
+     * depends on the memory region, not on the mask bits (libctru thread.h), and Rosalina (mask 3) runs on core 1 only;
+     * if this rc is not 0 on hardware, the crumb "armed" shows it and the thread runs on the system core. */
+    s_core_rc = probe_core(WD_CORE, WD_PRIO);
+    s_thread = NULL;
+    if (s_core_rc == 0) {
+        s_thread = threadCreate(wd_main, NULL, WD_STACK, WD_PRIO, WD_CORE, false);
+        if (s_thread == NULL) {
+            s_core_rc = -3; /* the probe passed but the real thread (memory?) did not: the default core */
+        }
+    }
     if (s_thread == NULL) {
-        s_core_rc = -3; /* the kernel refused core 3 (or no memory): the default core */
         s_thread = threadCreate(wd_main, NULL, WD_STACK, WD_PRIO, -2, false);
     }
     if (s_thread == NULL) {

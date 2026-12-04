@@ -238,6 +238,15 @@ int ctrdk_supervisor_stop(unsigned timeout_ms);
  * in recovery mode. */
 void ctrdk_supervisor_heartbeat(uint32_t frame, uint32_t flags);
 
+/* HOME, sleep and the power menu are normal: the game's frame counter stops there, and the supervisor must never call that
+ * a hang (no reset, no reboot). The client already registers its own libctru APT hook (on the first
+ * ctrdk_supervisor_heartbeat call) that sets CTRDK_SV_HB_PAUSED between APT_HOOK_ONSUSPEND and ONRESTORE and between
+ * ONSLEEP and ONWAKEUP, so a game that runs aptMainLoop needs nothing more. A game that handles APT in another way
+ * (or wants it explicit) calls ctrdk_supervisor_set_suspended(true) when it is suspended or the console sleeps, and
+ * (false) when it resumes or wakes. Both sources are independent; the heartbeat is paused while any is set. The supervisor
+ * also restarts its hang timer after a sleep gap and after any pause, so the game gets a full watch time to move again. */
+void ctrdk_supervisor_set_suspended(bool suspended);
+
 /* The client thread's view: 1 a session to the service is open, 0 not; sent counts the heartbeats
  * the service took. For a status line. */
 int ctrdk_supervisor_heartbeat_state(uint32_t* sent);

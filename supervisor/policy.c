@@ -19,6 +19,8 @@ void sv_wd_arm(SvWatch* w, uint32_t secs, uint64_t now_ms) {
     w->relaunches = 0;
     w->change_ms = now_ms;
     w->launch_ms = now_ms;
+    w->last_tick_ms = 0;
+    w->gave_up = false;
 }
 
 void sv_wd_launched(SvWatch* w, uint64_t now_ms) {
@@ -35,16 +37,31 @@ void sv_wd_pushed(SvWatch* w, uint64_t now_ms) {
 }
 
 void sv_wd_heartbeat(SvWatch* w, uint32_t frame, uint32_t flags, uint64_t now_ms) {
-    if (w->beats == 0 || frame != w->frame) {
+    bool was_paused = w->beats > 0 && (w->flags & (SV_HB_PAUSED | SV_HB_RECOVERY)) != 0;
+    bool paused = (flags & (SV_HB_PAUSED | SV_HB_RECOVERY)) != 0;
+    bool moved = w->beats == 0 || frame != w->frame;
+    /* HOME, sleep and update hold the frame counter while the beat count keeps moving: that is never a hang.
+     * The timer is held while paused and restarts when the pause ends (a full limit to resume). */
+    if (moved || paused || was_paused) {
         w->change_ms = now_ms;
-        if (w->relaunches > 0 && w->beats > 0 && now_ms > w->launch_ms && now_ms - w->launch_ms >= SV_RECOVERY_HEALTHY_MS) {
-            w->relaunches = 0; /* it has run well for a long time: the next trouble is a new one */
-        }
+    }
+    if (moved && w->relaunches > 0 && w->beats > 0 && now_ms > w->launch_ms && now_ms - w->launch_ms >= SV_RECOVERY_HEALTHY_MS) {
+        w->relaunches = 0; /* it has run well for a long time: the next trouble is a new one */
     }
     w->frame = frame;
     w->flags = flags;
     w->beats++;
     w->beat_ms = now_ms;
+    w->seen_alive = true;
+}
+
+bool sv_wd_gap(SvWatch* w, uint64_t now_ms) {
+    bool gap = w->last_tick_ms != 0 && now_ms > w->last_tick_ms && now_ms - w->last_tick_ms > SV_TICK_GAP_MS;
+    w->last_tick_ms = now_ms != 0 ? now_ms : 1;
+    if (gap) {
+        w->change_ms = now_ms;
+    }
+    return gap;
 }
 
 uint64_t sv_wd_stale_ms(const SvWatch* w, uint64_t now_ms) { return now_ms > w->change_ms ? now_ms - w->change_ms : 0; }
@@ -77,14 +94,17 @@ int sv_wd_tick(SvWatch* w, int game, uint64_t now_ms) {
         }
     }
     if (game == SV_GAME_STOPPED) {
-        if (!w->relaunch_on_exit || now_ms < w->launch_ms + SV_EXIT_GRACE_MS) {
-            return SV_WD_NONE; /* it ended; the PC decides (a clean exit to HOME stays) */
+        if (!w->relaunch_on_exit || !w->seen_alive || now_ms < w->launch_ms + SV_EXIT_GRACE_MS) {
+            return SV_WD_NONE; /* it ended (or never ran); the PC decides (a clean exit to HOME stays) */
         }
         if (w->relaunches < w->max_relaunches) {
             w->relaunches++;
             return SV_WD_RELAUNCH;
         }
-        return SV_WD_REBOOT; /* relaunches did not keep it alive */
+        /* Relaunches did not keep it alive. A stopped game is no hang: never reboot for it; give up. */
+        w->watch_s = 0;
+        w->gave_up = true;
+        return SV_WD_NONE;
     }
     if (w->beats > 0 && (w->flags & (SV_HB_PAUSED | SV_HB_RECOVERY))) {
         w->change_ms = now_ms; /* a paused or recovering game is never hung */

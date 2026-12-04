@@ -18,6 +18,7 @@
 #define SV_HB_RECOVERY 4u /* the crash screen waits for the PC: never hung */
 #define SV_LOADING_FACTOR 4u
 
+#define SV_TICK_GAP_MS 3000u /* two ticks further apart than this: the module was frozen (sleep); the timer restarts */
 #define SV_EXIT_GRACE_MS 5000u /* a launched game may be missing from the process list for this long */
 #define SV_RECOVERY_HEALTHY_MS 300000u /* a game that ran this long with a moving frame gets its relaunch budget back */
 
@@ -41,6 +42,9 @@ typedef struct {
     uint64_t launch_ms;      /* when the supervisor last launched the game (or the arm) */
     bool relaunch_on_exit;   /* relaunch a game whose process is gone (default off: a clean exit to HOME stays) */
     bool expect_stopped;     /* the PC ended the game (terminate, title): its absence is wanted */
+    bool seen_alive;         /* a heartbeat came since the module started: only then is a vanished process a game that ended */
+    bool gave_up;            /* the relaunches for a vanished game are spent: the watchdog disarmed itself (the caller logs it once) */
+    uint64_t last_tick_ms;   /* the last sv_wd_gap call (0 = none yet) */
 } SvWatch;
 
 void sv_wd_init(SvWatch* w, uint32_t max_relaunches);
@@ -57,7 +61,10 @@ bool sv_wd_due(const SvWatch* w, uint64_t now_ms);
 /* Called about once a second. game: SV_GAME_*. Returns:
  *   SV_WD_NONE     off; the PC ended the game (expect_stopped); fresh heartbeats; paused or recovery (the
  *                  timer restarts); a stopped game while relaunch_on_exit is off (the PC decides).
- *   SV_WD_RELAUNCH a stopped game with relaunch_on_exit (after SV_EXIT_GRACE_MS from the launch), or an
+ *                  A stopped game never causes a reboot: when relaunch_on_exit is on, the game was seen alive and
+ *                  the relaunch budget is spent, the watchdog disarms (watch_s = 0, gave_up = true) and returns NONE.
+ *   SV_WD_RELAUNCH a stopped game with relaunch_on_exit (after SV_EXIT_GRACE_MS from the launch, and only when a
+ *                  heartbeat was seen: no launch at boot of a game that never ran), or an
  *                  unknown state (emulator: no process list), while relaunches < max_relaunches. The count
  *                  is raised. The caller terminates, resets the GPU, launches, then calls sv_wd_launched.
  *   SV_WD_REBOOT   a game that still runs and did not move for the limit: NEVER terminate it (ending a
@@ -66,6 +73,10 @@ bool sv_wd_due(const SvWatch* w, uint64_t now_ms);
  *                  disarms only when the ladder is refused or fails.
  * "Unknown" counts as running only for the stale test (emulators). */
 int sv_wd_tick(SvWatch* w, int game, uint64_t now_ms);
+/* Call once per tick (about 1 s), before sv_wd_tick, with the same now_ms. True when the last call was more than
+ * SV_TICK_GAP_MS ago (the module did not run: the console slept): the frame timer restarts and the caller skips
+ * this tick. The first call after sv_wd_arm is never a gap. */
+bool sv_wd_gap(SvWatch* w, uint64_t now_ms);
 /* Milliseconds since the frame value changed (for status). */
 uint64_t sv_wd_stale_ms(const SvWatch* w, uint64_t now_ms);
 

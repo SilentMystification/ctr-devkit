@@ -761,6 +761,35 @@ static volatile int s_quit; /* ctrdk_supervisor_stop */
 static LightEvent s_hb_wake;
 static Thread s_hb_thread, s_ens_thread;
 
+/* HOME, sleep and the power menu stop the game's frame counter on purpose: the heartbeat then carries
+ * CTRDK_SV_HB_PAUSED (the supervisor never calls that a hang). Three independent sources, each cleared only by its own
+ * end, so a wake into a still-open HOME menu keeps the flag:
+ *   bit 0: libctru's APT hook (registered by the first ctrdk_supervisor_heartbeat call, so no game code is needed):
+ *          APTHOOK_ONSUSPEND .. APTHOOK_ONRESTORE
+ *   bit 1: the same hook: APTHOOK_ONSLEEP .. APTHOOK_ONWAKEUP
+ *   bit 2: ctrdk_supervisor_set_suspended(), for a game that handles APT itself and wants to be explicit. */
+static volatile uint32_t s_hb_susp;
+static aptHookCookie s_hb_apt_cookie;
+
+static void hb_apt_hook(APT_HookType hook, void* param) {
+    (void)param;
+    switch (hook) {
+    case APTHOOK_ONSUSPEND: __atomic_or_fetch(&s_hb_susp, 1u, __ATOMIC_SEQ_CST); break;
+    case APTHOOK_ONRESTORE: __atomic_and_fetch(&s_hb_susp, ~1u, __ATOMIC_SEQ_CST); break;
+    case APTHOOK_ONSLEEP: __atomic_or_fetch(&s_hb_susp, 2u, __ATOMIC_SEQ_CST); break;
+    case APTHOOK_ONWAKEUP: __atomic_and_fetch(&s_hb_susp, ~2u, __ATOMIC_SEQ_CST); break;
+    default: break;
+    }
+}
+
+void ctrdk_supervisor_set_suspended(bool suspended) {
+    if (suspended) {
+        __atomic_or_fetch(&s_hb_susp, 4u, __ATOMIC_SEQ_CST);
+    } else {
+        __atomic_and_fetch(&s_hb_susp, ~4u, __ATOMIC_SEQ_CST);
+    }
+}
+
 /* The client thread: the only place that talks to the service, so the app's frame loop never waits
  * for the supervisor. */
 static void hb_main(void* arg) {
@@ -784,7 +813,7 @@ static void hb_main(void* arg) {
         }
         if (session != 0) {
             uint32_t flags = s_hb_flags;
-            if (devupdate_busy != NULL && devupdate_busy()) {
+            if ((devupdate_busy != NULL && devupdate_busy()) || s_hb_susp != 0) {
                 flags |= CTRDK_SV_HB_PAUSED;
             }
             if (devupdate_in_recovery != NULL && devupdate_in_recovery()) {
@@ -882,6 +911,7 @@ void ctrdk_supervisor_heartbeat(uint32_t frame, uint32_t flags) {
         /* 8 KiB: hb_main calls ctrdk_supervisor_ensure (file reads, snprintf with 64-bit values, the preflight's
          * 512-byte block): 2.4 KiB of frames measured, too near the old 4 KiB (a thread stack has no guard page) */
         LightEvent_Init(&s_hb_wake, RESET_ONESHOT);
+        aptHook(&s_hb_apt_cookie, hb_apt_hook, NULL); /* libctru keeps a list of hooks: the game's own hooks stay */
         s_hb_thread = threadCreate(hb_main, NULL, 0x2000, 0x3F, -2, false);
     }
 }

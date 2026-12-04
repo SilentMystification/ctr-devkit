@@ -126,7 +126,7 @@ void __wrap_svcBreak(UserBreakType reason) {
 
 /* ---- Faults ---- */
 
-static u8 s_exc_stack[10][0x800] __attribute__((aligned(8)));
+static u8 s_exc_stack[SV_GUARD_SLOTS][0x800] __attribute__((aligned(8)));
 
 static void on_exception(ERRF_ExceptionInfo* info, CpuRegisters* regs) {
     (void)info;
@@ -135,7 +135,7 @@ static void on_exception(ERRF_ExceptionInfo* info, CpuRegisters* regs) {
 }
 
 void sv_guard_thread(int i) {
-    if (i >= 0 && i < 10) {
+    if (i >= 0 && i < SV_GUARD_SLOTS) {
         threadOnException(on_exception, s_exc_stack[i] + sizeof(s_exc_stack[i]), WRITE_DATA_TO_HANDLER_STACK);
     }
 }

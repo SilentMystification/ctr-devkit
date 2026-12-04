@@ -134,6 +134,7 @@ AccessControlInfo:
     - ptm:sysm
     - gsp::Gpu
     - APT:A
+    - APT:S
     - ndm:u
     - pm:dbg
     - hid:USER

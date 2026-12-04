@@ -73,6 +73,11 @@ void sv_stage_last(char* out, size_t n);
 /* The fault guard of thread slot i (0 main, 1 server, 2 heartbeat, 3 GPU reset): an exception
  * handler that ends the process. A no-op in the app build. */
 void sv_guard_thread(int i);
+/* Guard slots: 0 main, 1 server, 2 heartbeat, 3 GPU reset, 4 watchdog, SV_GUARD_JOB0 + n the watchdog's helper job n
+ * (each concurrent thread needs its own exception stack: two threads on one slot corrupt each other's handler stack). */
+#define SV_GUARD_JOB0 5
+#define SV_GUARD_JOBS 8
+#define SV_GUARD_SLOTS (SV_GUARD_JOB0 + SV_GUARD_JOBS)
 
 /* ---- wd.c: the watchdog thread (no network, no server loop) ---- */
 /* Idempotent. Sets the policy from cfg and arms it when watch= is set; starts the watchdog thread when a game

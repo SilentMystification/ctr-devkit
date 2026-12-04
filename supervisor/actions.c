@@ -23,7 +23,7 @@
 /* svcGetProcessInfo type 0x10001 (the title ID) is a Luma3DS kernel extension; on anything else
  * every call fails and the state is "unknown". */
 int sv_game_state(uint64_t tid, uint32_t* pid) {
-    static u32 pids[96];
+    u32 pids[96]; /* local: the watchdog, the server and the resume thread all call this */
     s32 n = 0;
     bool known = false;
     if (pid != NULL) {

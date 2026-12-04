@@ -9,6 +9,7 @@
  *   expect                 expect_stopped (the PC ended the game)   -> "ok"
  *   tick GAME T            sv_wd_tick (GAME -1, 0, 1)              -> "tick=R relaunches=N watch=S"
  *                          (R: 0 none, 1 relaunch, 2 reboot)
+ *   gap T                  sv_wd_gap                               -> "gap=0|1"
  *   ladder STEP HAVE       sv_ladder_next(STEP, HAVE) (STEP -1 = start) -> "ladder=NEXT name wait_s"
  *   rb NOW WIN MAX T...    sv_rb_count / sv_rb_allowed             -> "rb count=C allowed=0|1"
  *   rbfmt NOW WIN CAP T... sv_rb_format                            -> "rbfmt=LEN a,b,c"
@@ -71,6 +72,8 @@ int main(void) {
         } else if (strcmp(line, "exitrel") == 0) {
             w.relaunch_on_exit = strtoul(rest, NULL, 0) != 0;
             puts("ok");
+        } else if (strcmp(line, "gap") == 0) {
+            printf("gap=%d\n", sv_wd_gap(&w, strtoull(rest, NULL, 0)) ? 1 : 0);
         } else if (strcmp(line, "expect") == 0) {
             w.expect_stopped = true;
             puts("ok");
