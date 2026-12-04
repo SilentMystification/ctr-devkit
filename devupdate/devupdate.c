@@ -267,14 +267,23 @@ static void emu_write_args(void) {
     }
 }
 
+static u64 s_pr_t0;
+static void pr_step(const char* what) {
+    log_msg(2, "devupdate: prepare_relaunch %s %lu ms", what,
+            (unsigned long)((svcGetSystemTick() - s_pr_t0) / (SYSCLOCK_ARM11 / 1000u)));
+}
+
 void devupdate_prepare_relaunch(void) {
+    s_pr_t0 = svcGetSystemTick();
     emu_write_args();
+    pr_step("args file written");
     if (s_jump_self) {
         aptSetChainloaderToSelf();
     } else {
         aptSetChainloader(s_jump_tid, MEDIATYPE_SD);
     }
     aptSetChainloaderArgs(s_next_args, sizeof(s_next_args), NULL);
+    pr_step("chainloader set");
 }
 
 void devupdate_relaunch(void) {
@@ -454,8 +463,17 @@ static void resume(bool recovery) {
     s_busy = false;
 }
 
+/* One log line per blocking call of the hand-over, with the ms since its start (docs/PORT_3DS_EXIT_ROOTCAUSE.md 12:
+ * the server thread was blocked 12-13 s in here on the console and the logs did not say where). */
+static u64 s_ho_t0;
+static void ho_step(const char* step) {
+    log_msg(2, "devupdate: hand-over %s done %lu ms", step,
+            (unsigned long)((svcGetSystemTick() - s_ho_t0) / (SYSCLOCK_ARM11 / 1000u)));
+}
+
 /* After a push, a restart or a launch: hands over to the next launch. */
 static void hand_over(int fd, bool self, u64 tid, const char* args, bool recovery) {
+    s_ho_t0 = svcGetSystemTick();
     char with_from[DEVUPDATE_MAX_ARGS + 64];
     if (self && s_cfg.version != NULL && strlen(args) + strlen(s_cfg.version) + 16 < sizeof(with_from)) {
         /* the running build's stamp travels to the next launch, spaces as '_' */
@@ -467,6 +485,7 @@ static void hand_over(int fd, bool self, u64 tid, const char* args, bool recover
         args = with_from;
     }
     set_next(self, tid, args);
+    ho_step("set_next");
     /* A crash during the request moved the process into recovery mode: the app's exit path is gone (its game
      * thread crashed or hangs), so recovery's exit does the relaunch. */
     recovery = recovery || s_recovery;
@@ -486,6 +505,7 @@ static void hand_over(int fd, bool self, u64 tid, const char* args, bool recover
         recovery_exit(true);
     }
     bool now = s_cfg.on_ready != NULL ? s_cfg.on_ready(s_cfg.user) : true;
+    ho_step("on_ready");
     if (!now) {
         du_view_event(true, "", "relaunch deferred by the app");
         du_view_finish();
@@ -504,6 +524,7 @@ static void hand_over(int fd, bool self, u64 tid, const char* args, bool recover
         send_line(fd, "done");
         shutdown(fd, SHUT_RDWR);
     }
+    ho_step("reply");
     if (fd < 0 || s_cfg.on_relaunch != NULL) {
         /* No state of the app may prevent an update: if the app's exit path does not end the process
          * in time (its game thread is stuck in a load, a menu loop that does not poll), the server
@@ -517,13 +538,17 @@ static void hand_over(int fd, bool self, u64 tid, const char* args, bool recover
     } else {
         du_view_step("start title %016llx", (unsigned long long)tid);
     }
+    ho_step("log + view step");
     status(DEVUPDATE_PH_RELAUNCHING, 0, 0, s_next_args + ARG_PREFIX_LEN);
+    ho_step("status (updater redraw)");
     s_relaunch_req = true;
     if (s_cfg.on_relaunch != NULL) {
         if (!(envIsHomebrew() && !s_jump_self)) {
             devupdate_prepare_relaunch(); /* the app's exit() then runs aptExit, which chainloads */
+            ho_step("prepare_relaunch (args file, chainloader)");
         }
         s_cfg.on_relaunch(s_cfg.user);
+        ho_step("on_relaunch");
     }
 }
 
@@ -1339,29 +1364,50 @@ int32_t devupdate_start(const DevUpdateConfig* cfg) {
     return 0;
 }
 
+/* The call devupdate_stop is in (a console exit lost 15 s here, build #1248): read by the exit record. */
+static const char* volatile s_stop_stage = "-";
+const char* devupdate_stop_stage(void) { return s_stop_stage; }
+
 void devupdate_stop(void) {
     if (!s_running) {
         return;
     }
+    u64 t0 = svcGetSystemTick();
+#define STOP_STEP(name)                                                                                              \
+    do {                                                                                                             \
+        log_msg(2, "devupdate: stop %s done %lu ms", (name), (unsigned long)((svcGetSystemTick() - t0) / (SYSCLOCK_ARM11 / 1000u))); \
+        s_stop_stage = (name);                                                                                       \
+    } while (0)
     s_running = false;
     s_quit = 1;
+    s_stop_stage = "join server";
     if (s_server != NULL && threadGetCurrent() != s_server) {
         threadJoin(s_server, 2000000000ULL);
     }
+    STOP_STEP("join server");
+    s_stop_stage = "join recovery";
     LightEvent_Signal(&s_recovery_ev);
     if (s_recovery_thread != NULL && threadGetCurrent() != s_recovery_thread) {
         threadJoin(s_recovery_thread, 1000000000ULL);
     }
+    STOP_STEP("join recovery");
+    s_stop_stage = "close listener";
     close_listener();
+    STOP_STEP("close listener");
     aptUnhook(&s_cookie);
+    s_stop_stage = "socExit";
     if (s_own_soc) {
         socExit();
         s_own_soc = false;
     }
+    STOP_STEP("socExit");
+    s_stop_stage = "amExit";
     if (s_am_ok) {
         amExit();
         s_am_ok = false;
     }
+    STOP_STEP("amExit");
+#undef STOP_STEP
 }
 
 /* ---- Shared with files.c and queue.c ---- */

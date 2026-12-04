@@ -249,6 +249,9 @@ typedef struct {
  * socket buffer, the AM session, the title ID). Returns 0 or an error. */
 int32_t devupdate_start(const DevUpdateConfig* cfg);
 void devupdate_stop(void);
+/* The call devupdate_stop is in right now (or was in last): "join server", "join recovery", "close listener", "socExit",
+ * "amExit". For an exit record that names the blocking call. */
+const char* devupdate_stop_stage(void);
 bool devupdate_running(void);
 
 /* An update is installed and waits for the relaunch. */
