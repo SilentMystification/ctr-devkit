@@ -15,7 +15,7 @@
  *   S7.3  read only dump of the MPCore private timer and watchdog (svcBackdoor)
  *   MP.W  DESTRUCTIVE, never in the default list: arm the MPCore watchdog in
  *         watchdog mode with a long timeout and never service it. May reset
- *         the console.
+ *         the console. Runs only with the exact line "MP.W=YES" in tests.txt.
  */
 #include <3ds.h>
 #include <malloc.h>
@@ -111,15 +111,25 @@ static Result thr_start(Thr* t, Worker* w, int core) {
     return svcCreateThread(&t->h, worker_main, (u32)(uintptr_t)w, t->stack + STACK_BYTES / 4, 0x3F, core);
 }
 
-static void thr_stop(Thr* t) {
+/* Returns true when the thread ended and everything was freed. On a join timeout the thread may still run:
+ * clear the job, then LEAK the stack, the handle and (by the caller) the Worker so it never touches freed memory. */
+static bool thr_stop(Thr* t) {
     if (t->h != 0) {
         t->w->stop = 1;
-        svcWaitSynchronization(t->h, 2000000000LL);
+        Result r = svcWaitSynchronization(t->h, 2000000000LL);
+        if (R_FAILED(r)) {
+            t->w->job = NULL;
+            t->w->job_req = 0;
+            t->h = 0;
+            t->stack = NULL;
+            return false;
+        }
         svcCloseHandle(t->h);
         t->h = 0;
     }
     free(t->stack);
     t->stack = NULL;
+    return true;
 }
 
 static void sleep_ms(int ms) { svcSleepThread((s64)ms * 1000000LL); }
@@ -290,7 +300,9 @@ static void test_s71(void) {
         sleep_ms(50);
         logf_("S7.1 counter loop: %lu iterations, entry core %ld, cores seen mask 0x%lX", (unsigned long)w->count,
               (long)w->start_core, (unsigned long)w->seen);
-        thr_stop(&t);
+        if (!thr_stop(&t)) {
+            return; /* leaked on purpose */
+        }
     } else {
         free(t.stack);
     }
@@ -324,8 +336,9 @@ static void test_s72(void) {
         logf_("S7.2 counter loop on core 3: %lu iterations in 1 s", (unsigned long)w->count);
     }
     logf_("S7.2 result: %s", on3 ? "MOVE TO CORE 3 WORKS" : "no move to core 3");
-    thr_stop(&t);
-    free(w);
+    if (thr_stop(&t)) {
+        free(w);
+    }
 }
 
 /* ---- kernel mode callbacks (svcBackdoor): no libc, no stack protector ---- */
@@ -410,6 +423,8 @@ static bool run_on_core(int core, s32 (*fn)(void), const char* tag) {
         }
         if (w->job_req) {
             logf_("%s core %d: job did not complete", tag, core);
+            w->job = NULL;
+            w->job_req = 0;
             ok = false;
         } else {
             logf_("%s core %d: backdoor rc %08lX, ran on core %lu", tag, core, RC(w->job_rc),
@@ -417,8 +432,9 @@ static bool run_on_core(int core, s32 (*fn)(void), const char* tag) {
             ok = R_SUCCEEDED(w->job_rc);
         }
     }
-    thr_stop(&t);
-    free(w);
+    if (thr_stop(&t)) {
+        free(w);
+    }
     return ok;
 }
 
@@ -512,8 +528,9 @@ static void test_mpw(void) {
     }
     logf_("MP.W after disarm: count %08lX ctrl %08lX istat %08lX rstat %08lX", (unsigned long)g_kr[6],
           (unsigned long)g_kr[7], (unsigned long)g_kr[8], (unsigned long)g_kr[9]);
-    thr_stop(&t);
-    free(w);
+    if (thr_stop(&t)) {
+        free(w);
+    }
 }
 
 /* ---- config and main ---- */
@@ -527,6 +544,25 @@ static const Test TESTS[] = {
     {"S7.0", test_s70}, {"S7.1", test_s71}, {"S7.2", test_s72}, {"S7.3", test_s73}, {"MP.W", test_mpw},
 };
 #define NTESTS (sizeof(TESTS) / sizeof(TESTS[0]))
+
+/* MP.W is destructive: only the exact, case-sensitive line "MP.W=YES" runs it; a line with '#' is ignored. */
+static bool mpw_confirmed(const char* raw) {
+    for (const char* p = raw; *p;) {
+        const char* e = p;
+        while (*e && *e != '\n') {
+            e++;
+        }
+        size_t n = (size_t)(e - p);
+        if (n > 0 && p[n - 1] == '\r') {
+            n--;
+        }
+        if (n == 8 && memcmp(p, "MP.W=YES", 8) == 0) {
+            return true;
+        }
+        p = *e ? e + 1 : e;
+    }
+    return false;
+}
 
 static bool listed(const char* cfg, const char* id) {
     size_t n = strlen(id);
@@ -560,6 +596,20 @@ int main(int argc, char** argv) {
             fclose(f);
         }
     }
+    bool mpw_ok = mpw_confirmed(cfg);
+    /* Lines containing '#' are ignored. */
+    for (char* ls = cfg; *ls;) {
+        char* le = ls;
+        bool hash = false;
+        while (*le && *le != '\n') {
+            hash |= *le == '#';
+            le++;
+        }
+        if (hash) {
+            memset(ls, ' ', (size_t)(le - ls));
+        }
+        ls = *le ? le + 1 : le;
+    }
     for (char* c = cfg; *c; c++) {
         if (*c == '\r' || *c == '\n') {
             *c = ' ';
@@ -572,7 +622,7 @@ int main(int argc, char** argv) {
         char tmp[512];
         snprintf(tmp, sizeof(tmp), "%s", cfg);
         for (char* tok = strtok(tmp, " ,;\t"); tok != NULL; tok = strtok(NULL, " ,;\t")) {
-            bool known = false;
+            bool known = strcmp(tok, "MP.W=YES") == 0;
             for (size_t i = 0; i < NTESTS; i++) {
                 known |= strcasecmp(tok, TESTS[i].id) == 0;
             }
@@ -582,7 +632,8 @@ int main(int argc, char** argv) {
         }
     }
     for (size_t i = 0; i < NTESTS; i++) {
-        if (!listed(cfg, TESTS[i].id)) {
+        bool is_mpw = strcmp(TESTS[i].id, "MP.W") == 0;
+        if (is_mpw ? !mpw_ok : !listed(cfg, TESTS[i].id)) {
             continue;
         }
         logf_("---- %s start ----", TESTS[i].id);
