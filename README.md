@@ -173,6 +173,29 @@ What Azahar can and cannot show, as checked here (`tools/port3ds/devupdate_azaha
   - Any APT application jump (relaunch, `restart`, the bootstrap's jump). The Flatpak Azahar's Qt frontend aborts (`std::out_of_range`) or never starts the new title. So the deliver arguments of a relaunch can only be checked on hardware.
   - Keeping the old install after a cancelled push. Azahar's AM writes the CIA straight into the installed title's content folder and deletes it on cancel, so a refused push over an installed title removes that install there. The console's AM imports to a temporary area, but this has to be checked on hardware.
 
+## arm9link
+
+> **Development builds only, and optional.** The ARM11 client of the shared-memory channel to ARM9 modules loaded by a
+> chainloaded FIRM (docs/ARM9_COPROCESSOR_DESIGN.md). The protocol: `include/ctrdk/arm9link_proto.h`. With no ARM9 module
+> the client still runs and costs a few microseconds per frame; nothing breaks.
+
+Link `ctrdk_arm9link`, include `ctrdk/arm9link.h`. `a9l_init` allocates one 4 KB aligned block in linear memory (control
+block, in-ring, out-ring, heap guard table, crash area) and publishes its magic last. Then:
+
+- `a9l_heartbeat(role, stage)` plain stores from any thread; `a9l_frame_end(frame, ticks, n)` once per frame on one thread
+  (frame record, ring publish, two cache cleans); `a9l_log` / `a9l_vlog` binary log records (format string address plus up to
+  six 32-bit arguments, no `%s`, no 64-bit or float; returns -1 for such a format so the caller formats text); `a9l_event`;
+  `a9l_request` and `a9l_poll_out` for the ARM9 answers; `a9l_present` (an ARM9 module is alive, checked once a second);
+  `a9l_pause` (HOME, sleep); `a9l_guard_add/remove`; `a9l_exit` first thing of the exit path (zeroes the magic).
+- Nothing blocks. A full ring or a busy lock drops the record and counts it (`a9l_stats`).
+- Cache rule: the client uses `svcStoreProcessDataCache` (clean only) to publish, so the ExHeader must allow SVC 0x52, 0x53
+  and 0x54. A cache line that both sides write (the two ring headers, request/ack) is cleaned whole: the ARM9 must keep its
+  own private copy of the index it owns and treat the block copy as write-only.
+
+Host side: `arm9link/a9l_decode.py` decodes record streams and the hang dump (an `A9lDumpHdr` inside the additional-data
+section of a Luma ARM9 dump) with the game ELF for the format strings; `devupdate.py luma-dumps --parse FILE --elf E`
+prints it. Tests: `python3 -I arm9link/test_a9l_decode.py`.
+
 ## supervisor
 
 > **Development builds only, and optional.** Do not ship it, and do not call the client in a release. It needs Luma3DS: Luma's sm does not check service access, and its kernel extension gives the process list and title IDs. The design, the facts behind it (verified or not) and the test plan: `docs/CTR_DEVKIT_PLAN.md`, "Supervisor".
