@@ -1337,6 +1337,7 @@ void devupdate_stop(void) {
     u64 t0 = svcGetSystemTick();
 #define STOP_STEP(name)                                                                                              \
     do {                                                                                                             \
+        s_stop_stage = "log after " name; /* a stall in the log call names this step, not the finished one */         \
         log_msg(2, "devupdate: stop %s done %lu ms", (name), (unsigned long)((svcGetSystemTick() - t0) / (SYSCLOCK_ARM11 / 1000u))); \
         s_stop_stage = (name);                                                                                       \
     } while (0)
