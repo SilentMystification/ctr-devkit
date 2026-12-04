@@ -240,6 +240,12 @@ typedef struct {
      * 2. APT_HardwareResetAsync (a hardware reset: comes back at the HOME Menu, not in the app). */
     bool allow_reboot;
     int (*on_reboot)(void* user);
+    /* The app's one exit controller (docs/PORT_3DS_EXIT_ROOTCAUSE.md). Set: the library never sets the chainloader,
+     * ends a process or reboots the console itself; it only asks. kind: DEVUPDATE_EXIT_REBOOT (the "reboot"
+     * command; the controller calls devupdate_reboot_own_title in its last state). A restart, push or launch is
+     * on_relaunch (which the app turns into its exit request; the controller then calls devupdate_prepare_relaunch
+     * in its last state), and a recovery exit is on_recovery_exit. Must only record the request and signal. */
+    void (*on_exit_request)(int kind, bool relaunch, void* user);
     /* Informational messages: level 0 error, 1 warning, 2 info. */
     void (*log)(int level, const char* text, void* user);
     void* user;
@@ -248,6 +254,16 @@ typedef struct {
 /* Starts the server thread and prepares recovery mode (its thread, the
  * socket buffer, the AM session, the title ID). Returns 0 or an error. */
 int32_t devupdate_start(const DevUpdateConfig* cfg);
+#define DEVUPDATE_EXIT_REBOOT 1
+/* The controller's last-state calls (exitprims.c): NS_RebootToTitle(SD, title) with the result, and the second step
+ * of the reboot ladder, APT_HardwareResetAsync. Only the app's exit controller calls them. */
+int32_t devupdate_reboot_own_title(uint64_t title_id);
+int32_t devupdate_hardware_reset(void);
+/* The own title ID the reboot command targets (0 before devupdate_start). */
+uint64_t devupdate_title_id(void);
+/* The app's exit controller started: the server takes no new request (a running one finishes) and never ends the
+ * process. devupdate_stop() then joins it. */
+void devupdate_exit_begin(void);
 void devupdate_stop(void);
 /* The call devupdate_stop is in right now (or was in last): "join server", "join recovery", "close listener", "socExit",
  * "amExit". For an exit record that names the blocking call. */

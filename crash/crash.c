@@ -91,6 +91,11 @@ static volatile int s_wd_takeover;   /* recovery: the crashed thread missed its 
 static volatile int s_apt_sleep;     /* the console sleeps (lid closed): no frames is not a hang */
 
 static u32 uptime_ms(void) { return (u32)((svcGetSystemTick() - s_boot_tick) / TICKS_PER_MS); }
+/* The clock of every deadline here (guard, report, exit): the app's owned clock when it gave one (CrashConfig.owned_ms:
+ * time in HOME, an applet or sleep does not count), else the uptime. Reports and the "uptime" text use uptime_ms. */
+static u32 dl_ms(void) { return s_cfg.owned_ms != NULL ? s_cfg.owned_ms(s_cfg.user) : uptime_ms(); }
+static volatile int s_exit_mode; /* crash_exit_mode: the app's exit controller owns the exit; the watchdog only reports */
+static volatile int s_exit_why;  /* the reason code the next exit request carries (CrashExitWhy) */
 
 static void log_msg(int level, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 static void log_msg(int level, const char* fmt, ...) {
@@ -118,7 +123,7 @@ static Thread s_guard_thread;
 
 void crash_guard_arm(const char* what, unsigned ms) {
     s_guard_what = what != NULL ? what : "?";
-    s_guard_ms = (uptime_ms() + ms) | 1u;
+    s_guard_ms = (dl_ms() + ms) | 1u;
 }
 void crash_guard_disarm(void) { s_guard_ms = 0; }
 
@@ -133,11 +138,15 @@ static void guard_main(void* arg) {
             return;
         }
         u32 dl = s_guard_ms;
-        if (dl != 0 && (s32)(uptime_ms() - dl) >= 0) {
+        if (dl != 0 && (s32)(dl_ms() - dl) >= 0) {
             static const char m[] = "[CRASH] guard: a checkpoint was not reached, ending the process\n";
             svcOutputDebugString(m, (int)sizeof(m) - 1);
             svcOutputDebugString(s_guard_what, (int)strlen(s_guard_what));
-            svcExitProcess();
+            s_guard_ms = 0;
+            if (s_cfg.on_guard_expired != NULL) {
+                s_cfg.on_guard_expired(s_guard_what, s_cfg.user); /* the app's terminal exit: never a bare svcExitProcess */
+            }
+            ctrdk_crash_end_process(false);
         }
     }
 }
@@ -323,8 +332,22 @@ static void crash_printf(const char* fmt, ...) {
  * EXIT hooks do what must not be skipped. Nothing here waits for the GPU or another thread without a bound:
  * the chainload (aptExit) gets 4.5 s, then the watchdog thread (or a second caller) ends the process
  * without it. */
+static void park_forever(void) __attribute__((noreturn));
+
+void crash_exit_mode(void) { s_exit_mode = 1; }
+
 void crash_exit_process(void) {
     static volatile int s_exit_started;
+    if (s_cfg.on_exit_request != NULL) {
+        /* The app has one exit controller (docs/PORT_3DS_EXIT_ROOTCAUSE.md): the exit is a request to it, never
+         * a second sequence on this thread. This thread waits; the controller ends the process. */
+        if (!__atomic_exchange_n(&s_exit_started, 1, __ATOMIC_ACQ_REL)) {
+            STAGE("exit request");
+            s_deadline_ms = 0;
+            s_cfg.on_exit_request(s_exit_why, s_cfg.user);
+        }
+        park_forever();
+    }
     if (!__atomic_exchange_n(&s_exit_started, 1, __ATOMIC_ACQ_REL)) {
         STAGE("exit");
         crash_guard_arm("exit", 12000); /* the hold wait, the EXIT hooks and aptExit together */
@@ -337,9 +360,9 @@ void crash_exit_process(void) {
         STAGE("exit hooks");
         s_deadline_exit = 1;
         if (s_crash_ms == 0) {
-            s_crash_ms = uptime_ms() | 1u; /* an exit with no crash (the updater's deadline): the watchdog times it too */
+            s_crash_ms = dl_ms() | 1u; /* an exit with no crash (the updater's deadline): the watchdog times it too */
         }
-        s_deadline_ms = (uptime_ms() + 6000u) | 1u;
+        s_deadline_ms = (dl_ms() + 6000u) | 1u;
         run_hooks(CRASH_STAGE_EXIT);
         STAGE("aptExit");
         if (s_report_fd >= 0) {
@@ -351,13 +374,11 @@ void crash_exit_process(void) {
          * alone ends the process without that, and the console stayed on the crash screen until a restart. The
          * watchdog ends the process if aptExit hangs (4.5 s; the guard at 8 s). */
         s_deadline_exit = 1;
-        s_crash_ms = uptime_ms() | 1u;
+        s_crash_ms = dl_ms() | 1u;
         s_deadline_ms = (s_crash_ms + 4500u) | 1u;
-        aptExit();
+        ctrdk_crash_end_process(true);
     }
-    svcExitProcess();
-    for (;;) {
-    }
+    ctrdk_crash_end_process(false);
 }
 
 /* Who ends the process after a crash in recovery mode: the crash screen's wait (START, or the recovery's
@@ -366,7 +387,6 @@ void crash_exit_process(void) {
 static volatile int s_exit_claim;
 static bool claim_exit(void) { return !__atomic_exchange_n(&s_exit_claim, 1, __ATOMIC_ACQ_REL); }
 
-static void park_forever(void) __attribute__((noreturn));
 static void park_forever(void) {
     for (;;) {
         svcSleepThread(1000000000LL);
@@ -412,6 +432,7 @@ int crash_stop_threads(unsigned timeout_ms) {
  * hook, a file write or the screen): recovery must not depend on it. */
 void crash_recovery_exit(bool chainload) {
     s_recovery_exit = chainload ? 2 : 1;
+    s_exit_why = chainload ? CRASH_EXIT_RECOVERY_CHAINLOAD : CRASH_EXIT_RECOVERY;
     if (s_in_crash && s_waiting) {
         for (int i = 0; i < 100 && !s_exit_claim; i++) {
             svcSleepThread(10000000LL); /* the wait polls every 16 ms; it may be stuck in aptMainLoop: 1 s */
@@ -544,7 +565,7 @@ static int dump_threads(int stuck, u32* ctx_out) {
         if (r->hi == 0 || r->handle == 0 || (me >= r->lo && me <= r->hi)) {
             continue; /* not valid yet, or the thread running this dump */
         }
-        if (uptime_ms() - s_crash_ms > 2000u) {
+        if (dl_ms() - s_crash_ms > 2000u) {
             crash_printf("[CRASH] thread dump stopped after 2 s (the report has a deadline)");
             break;
         }
@@ -796,7 +817,7 @@ static void crash_screen_wait(bool recovery, bool apt) {
         park_forever(); /* another thread (recovery, the watchdog) is ending the process */
     }
     s_deadline_exit = 1;
-    s_deadline_ms = (uptime_ms() + 4500u) | 1u; /* the exit below must not hang the console */
+    s_deadline_ms = (dl_ms() + 4500u) | 1u; /* the exit below must not hang the console */
 }
 
 /* Test aid (CrashConfig.screen_dump): what is in the frame buffers, as PPM files. */
@@ -840,7 +861,7 @@ static void crash_report(CrashInfo* ci, int thread_dump_stuck) {
         park_forever();
     }
     s_crash_tid = tid;
-    s_crash_ms = uptime_ms() | 1u;
+    s_crash_ms = dl_ms() | 1u;
     s_deadline_exit = 0;
     s_deadline_ms = (s_crash_ms + 5000u) | 1u;
     crash_guard_arm("crash report", 15000);
@@ -1041,6 +1062,9 @@ static void watchdog_main(void* arg) {
         if (s_wd_quit) {
             return;
         }
+        if (s_exit_mode) {
+            continue; /* the app's exit controller owns the exit: no recovery attempt, no report, no second exit */
+        }
         if (s_wd_takeover) {
             /* Recovery mode with a crashed thread that never reached its wait: START still ends the process. */
             hidScanInput();
@@ -1048,14 +1072,15 @@ static void watchdog_main(void* arg) {
                 static const char m[] = "[CRASH] watchdog: START in recovery mode, ending the process\n";
                 svcOutputDebugString(m, (int)sizeof(m) - 1);
                 s_deadline_exit = 1;
-                s_deadline_ms = (uptime_ms() + 4500u) | 1u;
+                s_deadline_ms = (dl_ms() + 4500u) | 1u;
+                s_exit_why = CRASH_EXIT_START;
                 crash_exit_process();
             }
         }
         u32 started = s_crash_ms;
         if (started) {
             u32 dl = s_deadline_ms;
-            if (dl && (s32)(uptime_ms() - dl) >= 0 && !s_deadline_exit && try_recovery()) {
+            if (dl && (s32)(dl_ms() - dl) >= 0 && !s_deadline_exit && try_recovery()) {
                 /* The report missed its deadline, but the updater's recovery server runs on its own thread:
                  * keep the process. The crashed thread stays where it is; START is polled here. (A report
                  * thread that never even got to the hand-over is handed over from here.) */
@@ -1069,7 +1094,7 @@ static void watchdog_main(void* arg) {
                 report_copy_add(m, n); /* no card write here: the card may be what the crashed thread waits for */
                 continue;
             }
-            if (dl && (s32)(uptime_ms() - dl) >= 0) {
+            if (dl && (s32)(dl_ms() - dl) >= 0) {
                 /* The stage first, to the debugger only (no I/O that could hang); the guard thread ends the
                  * process 2.5 s later if this exit path hangs too. */
                 char m[160];
@@ -1079,6 +1104,7 @@ static void watchdog_main(void* arg) {
                 svcOutputDebugString(m, n);
                 crash_guard_arm("watchdog deadline", 2500);
                 emit_line(m, n);
+                s_exit_why = CRASH_EXIT_WATCHDOG;
                 crash_exit_process();
             }
             continue;
@@ -1118,7 +1144,7 @@ static void watchdog_main(void* arg) {
             continue;
         }
         s_wd_stalled_s = stalled;
-        s_crash_ms = uptime_ms() | 1u; /* the report below is timed from here */
+        s_crash_ms = dl_ms() | 1u; /* the report below is timed from here */
         s_deadline_ms = (s_crash_ms + 5000u) | 1u;
         /* Above the app's worker priorities (0x30 and below): a core-1 thread that spins must not starve the
          * report (on the console the old 0x3F report took over 5 s for a dozen lines and was ended). */
@@ -1132,6 +1158,7 @@ static void watchdog_main(void* arg) {
                 s_wd_takeover = 1;
                 continue;
             }
+            s_exit_why = CRASH_EXIT_WATCHDOG;
             crash_exit_process();
         }
     }
@@ -1254,9 +1281,9 @@ void crash_start(void) {
         }
     }
     if (s_guard_thread == NULL) {
-        s_guard_thread = threadCreate(guard_main, NULL, 4 * 1024, 0x1A, 1, false);
+        s_guard_thread = threadCreate(guard_main, NULL, 12 * 1024, 0x1A, 1, false);
         if (s_guard_thread == NULL) {
-            s_guard_thread = threadCreate(guard_main, NULL, 4 * 1024, 0x1A, 0, false);
+            s_guard_thread = threadCreate(guard_main, NULL, 12 * 1024, 0x1A, 0, false);
         }
     }
     log_msg(2, "watchdog: %d s, monitor thread %s, guard thread %s", s_cfg.watchdog_seconds,

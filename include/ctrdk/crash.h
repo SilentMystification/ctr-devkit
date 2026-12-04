@@ -78,6 +78,15 @@ typedef struct {
     uint32_t tid, pc, lr, sp;
 } CrashRemoteThread;
 
+/* Why the library asks the app to end the process (CrashConfig.on_exit_request). */
+typedef enum {
+    CRASH_EXIT_CRASH = 0,         /* an exception or fatal, after the report and the screen */
+    CRASH_EXIT_WATCHDOG = 1,      /* a deadline of the report or of an exit passed, or the monitor could not report */
+    CRASH_EXIT_RECOVERY = 2,      /* the recovery service ends the process */
+    CRASH_EXIT_RECOVERY_CHAINLOAD = 3, /* ... and starts the next title (the chainloader is set) */
+    CRASH_EXIT_START = 4          /* START on the crash screen */
+} CrashExitWhy;
+
 typedef struct {
     const char* app_name;    /* crash screen title: "<app_name> crashed" */
     const char* report_path; /* report file, appended; NULL = none. Written with open/write, no heap */
@@ -118,6 +127,19 @@ typedef struct {
      * a negative error; snap_index names the saved snapshot. Called on the watchdog's report thread;
      * it may block (the report's 5 s deadline covers it). NULL = none. */
     int (*remote_threads)(CrashRemoteThread* out, int max, uint32_t* snap_index, void* user);
+    /* The app's one exit controller. Set: every exit the library would make (after a crash, a watchdog deadline,
+     * START, crash_recovery_exit) is this call (why is a CrashExitWhy) and nothing else: the library neither runs
+     * the EXIT hooks nor calls aptExit or svcExitProcess itself, and the calling thread then parks. It must only
+     * record the request and signal (no I/O, no waits). NULL: the library ends the process itself (the fallback
+     * for apps without a controller). */
+    void (*on_exit_request)(int why, void* user);
+    /* The guard (crash_guard_arm) expired: the controller is stuck. The app's last-resort exit (reset guarded and
+     * bounded, gfxExit bounded, aptExit bounded, then the process ends). Called on the guard thread (12 KiB stack).
+     * NULL: the library ends the process. */
+    void (*on_guard_expired)(const char* what, void* user);
+    /* Clock of the library's deadlines (guard, report, exit), in ms. NULL: the uptime. An app gives its owned-time
+     * clock, so HOME, an applet and sleep are not counted (a deadline must not fire while the GPU is released). */
+    uint32_t (*owned_ms)(void* user);
 } CrashConfig;
 
 /* crash_setup + crash_start. */
@@ -169,6 +191,13 @@ void crash_test(const char* kind);
  * (the HOME Menu takes the screens back; bounded by the watchdog) and ends the
  * process with svcExitProcess. */
 void crash_exit_process(void) __attribute__((noreturn));
+/* The app's exit controller has taken over: the watchdog monitor only counts (no hang report, no recovery attempt,
+ * no deadline exit). The guard stays armed as the last resort. */
+void crash_exit_mode(void);
+/* The library's one place that ends the process (crash/exitprims.c): aptExit first when chainload is true, then
+ * svcExitProcess. Only the library's fallback exit and the guard's last resort call it; an app with an exit
+ * controller never reaches it (CrashConfig.on_exit_request). */
+void ctrdk_crash_end_process(bool chainload) __attribute__((noreturn));
 /* From a recovery service: ends the crashed thread's wait. chainload: run
  * aptExit() before the exit, so a chainloader set with aptSetChainloader*
  * takes effect. */
