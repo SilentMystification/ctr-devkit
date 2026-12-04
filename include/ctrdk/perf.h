@@ -112,6 +112,9 @@ void ctrdk_perf_read(CtrdkPerfSample* out);
 /* The calling core's CCNT/PMN0/PMN1 only (3 SVCs with the SVC backend, 1 with
  * the backdoor; ctrdk_perf_read adds one per SCU counter). */
 void ctrdk_perf_read_core(CtrdkPerfSample* out);
+/* Lean variant for one fixed core (the caller's; pass the core ctrdk_perf_init ran on): out = CCNT, PMN0, PMN1 as
+ * 32-bit values, one SVC with the backdoor (three with the SVC backend), no tick, no event-generation check. */
+int ctrdk_perf_read_lean(int core, uint32_t out[3]);
 /* b - a; valid only where both are, on the same core and event generation. */
 void ctrdk_perf_diff(const CtrdkPerfSample* a, const CtrdkPerfSample* b, CtrdkPerfSample* out);
 /* Adds d into acc (same events), for per-frame sums. */

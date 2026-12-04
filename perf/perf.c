@@ -244,6 +244,31 @@ static void read_impl(CtrdkPerfSample* out, bool scu) {
     out->valid = (core_ok ? 1u : 0u) | (scu_ok && out->nscu > 0 ? 2u : 0u);
 }
 
+/* The lean read for a profiler that reads very often on one fixed core: no core id, no tick, no event-generation check
+ * (the events were programmed by ctrdk_perf_init on this core and do not change). Backdoor: one SVC. SVC backend: three.
+ * out: CCNT, PMN0, PMN1 (32 bits: use differences). Returns 1 when the counters ran. */
+int ctrdk_perf_read_lean(int core, uint32_t out[3]) {
+    if (s_backend == CTRDK_PERF_BACKDOOR && core >= 0 && core < 4) {
+        svcBackdoor(bd_read);
+        out[0] = s_bd_val[core][1];
+        out[1] = s_bd_val[core][2];
+        out[2] = s_bd_val[core][3];
+        return (s_bd_val[core][0] & 1u) ? 1 : 0;
+    }
+    if (s_backend != CTRDK_PERF_SVC) {
+        return 0;
+    }
+    u64 v;
+    int ok = 1;
+    ok &= R_SUCCEEDED(svcControlPerformanceCounter(&v, PERFCOUNTEROP_GET_VALUE, PERFCOUNTERREG_CORE_CYCLE_COUNTER, 0));
+    out[0] = (uint32_t)v;
+    ok &= R_SUCCEEDED(svcControlPerformanceCounter(&v, PERFCOUNTEROP_GET_VALUE, PERFCOUNTERREG_CORE_COUNT_REG_0, 0));
+    out[1] = (uint32_t)v;
+    ok &= R_SUCCEEDED(svcControlPerformanceCounter(&v, PERFCOUNTEROP_GET_VALUE, PERFCOUNTERREG_CORE_COUNT_REG_1, 0));
+    out[2] = (uint32_t)v;
+    return ok;
+}
+
 void ctrdk_perf_read(CtrdkPerfSample* out) { read_impl(out, true); }
 void ctrdk_perf_read_core(CtrdkPerfSample* out) { read_impl(out, false); }
 
