@@ -777,8 +777,9 @@ def ftp_push(args, cia):
 
 def files_put(args, local, remote):
     data = Path(local).read_bytes()
-    if not REL_RE.match(remote) or ".." in remote.split("/"):
-        raise SystemExit(f"devupdate: bad remote name {remote!r} (letters, digits, . _ - + and /)")
+    rel = remote[4:] if remote.startswith("@sd/") else remote  # "@sd/": the console allows only a few SD folders
+    if not REL_RE.match(rel) or ".." in rel.split("/"):
+        raise SystemExit(f"devupdate: bad remote name {remote!r} (letters, digits, . _ - + and /; optional @sd/ prefix)")
     if use_ftp(args):
         try:
             return "done", ftp_put(args, local, remote)
