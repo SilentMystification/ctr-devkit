@@ -18,8 +18,16 @@
 #define SV_HB_RECOVERY 4u /* the crash screen waits for the PC: never hung */
 #define SV_LOADING_FACTOR 4u
 
+#define SV_EXIT_GRACE_MS 5000u /* a launched game may be missing from the process list for this long */
+#define SV_RECOVERY_HEALTHY_MS 300000u /* a game that ran this long with a moving frame gets its relaunch budget back */
+
 enum { SV_GAME_UNKNOWN = -1, SV_GAME_STOPPED = 0, SV_GAME_RUNNING = 1 };
-enum { SV_WD_NONE = 0, SV_WD_RELAUNCH = 1, SV_WD_GIVE_UP = 2 };
+/* SV_WD_RELAUNCH: the process is gone (or the state is unknown and the budget is left): terminate if
+ * needed, GPU reset, launch. SV_WD_REBOOT: a game that still runs does not move (or relaunches did
+ * not help): never end it, climb the reboot ladder. */
+enum { SV_WD_NONE = 0, SV_WD_RELAUNCH = 1, SV_WD_REBOOT = 2 };
+/* The reboot ladder, in order. The first four are the steps; SV_STEP_NONE ends it. */
+enum { SV_STEP_NS = 0, SV_STEP_APT = 1, SV_STEP_PTM = 2, SV_STEP_KERNEL = 3, SV_STEP_COUNT = 4, SV_STEP_NONE = -1 };
 
 typedef struct {
     uint32_t watch_s;        /* 0 = off */
@@ -30,6 +38,9 @@ typedef struct {
     uint32_t beats;          /* heartbeats since the last launch */
     uint64_t change_ms;      /* when the frame value last changed (or the last launch / arm) */
     uint64_t beat_ms;        /* when the last heartbeat came */
+    uint64_t launch_ms;      /* when the supervisor last launched the game (or the arm) */
+    bool relaunch_on_exit;   /* relaunch a game whose process is gone (default off: a clean exit to HOME stays) */
+    bool expect_stopped;     /* the PC ended the game (terminate, title): its absence is wanted */
 } SvWatch;
 
 void sv_wd_init(SvWatch* w, uint32_t max_relaunches);
@@ -40,15 +51,38 @@ void sv_wd_launched(SvWatch* w, uint64_t now_ms);
 /* After a push: the relaunch count is 0 again, then as sv_wd_launched. */
 void sv_wd_pushed(SvWatch* w, uint64_t now_ms);
 void sv_wd_heartbeat(SvWatch* w, uint32_t frame, uint32_t flags, uint64_t now_ms);
-/* Called a few times a second. game: SV_GAME_*. Returns SV_WD_RELAUNCH (the caller terminates,
- * resets the GPU, relaunches, then calls sv_wd_launched; the count is already raised), SV_WD_GIVE_UP
- * (the limit was reached: the watchdog has disarmed itself), or SV_WD_NONE.
- * Rules: off -> none; the game stopped -> none (it ended; the PC decides); paused or recovery ->
- * the timer restarts; otherwise no frame change for watch_s (x SV_LOADING_FACTOR while loading) ->
- * relaunch, or give up after max_relaunches. "Unknown" counts as running (emulators: no process list). */
+/* True when the frame value has not moved for the limit (watch_s, x SV_LOADING_FACTOR while loading or
+ * before the first heartbeat): the only case where the process list matters besides relaunch_on_exit. */
+bool sv_wd_due(const SvWatch* w, uint64_t now_ms);
+/* Called about once a second. game: SV_GAME_*. Returns:
+ *   SV_WD_NONE     off; the PC ended the game (expect_stopped); fresh heartbeats; paused or recovery (the
+ *                  timer restarts); a stopped game while relaunch_on_exit is off (the PC decides).
+ *   SV_WD_RELAUNCH a stopped game with relaunch_on_exit (after SV_EXIT_GRACE_MS from the launch), or an
+ *                  unknown state (emulator: no process list), while relaunches < max_relaunches. The count
+ *                  is raised. The caller terminates, resets the GPU, launches, then calls sv_wd_launched.
+ *   SV_WD_REBOOT   a game that still runs and did not move for the limit: NEVER terminate it (ending a
+ *                  process stuck in GSP crashed the console), the caller climbs the ladder; or the relaunch
+ *                  budget is spent and the game is still missing or still silent. No GIVE_UP: the caller
+ *                  disarms only when the ladder is refused or fails.
+ * "Unknown" counts as running only for the stale test (emulators). */
 int sv_wd_tick(SvWatch* w, int game, uint64_t now_ms);
 /* Milliseconds since the frame value changed (for status). */
 uint64_t sv_wd_stale_ms(const SvWatch* w, uint64_t now_ms);
+
+/* ---- Reboot ladder and its persistent limit ---- */
+/* The step after `step` (SV_STEP_NONE to start: the first), skipping SV_STEP_NS when no game is known. */
+int sv_ladder_next(int step, bool have_game);
+const char* sv_step_name(int step);
+/* How long the caller waits after a step returned success for the console to go down. */
+uint32_t sv_step_wait_s(int step);
+/* Reboot times (wall-clock seconds, as kept in the counter file). now < 1e9 means the clock is not
+ * set: every entry counts. */
+uint32_t sv_rb_count(const uint64_t* t, size_t n, uint64_t now_s, uint32_t window_s);
+bool sv_rb_allowed(const uint64_t* t, size_t n, uint64_t now_s, uint32_t max, uint32_t window_s);
+/* Counter file text: numbers separated by white space. Returns how many were read (at most max). */
+size_t sv_rb_parse(const char* text, uint64_t* out, size_t max);
+/* The new file text: the entries still inside the window, then now_s. Returns the length, -1 if it does not fit. */
+int sv_rb_format(const uint64_t* t, size_t n, uint64_t now_s, uint32_t window_s, char* out, size_t cap);
 
 /* "key=value" words in a command's argument text: the value as an integer (decimal, or hex with 0x),
  * or def if the key is missing or bad. */

@@ -5,7 +5,13 @@
  *   arm S T                sv_wd_arm(S seconds) at T ms            -> "ok"
  *   launched T / pushed T                                          -> "ok"
  *   hb FRAME FLAGS T       sv_wd_heartbeat                         -> "ok"
+ *   exitrel 0|1           relaunch_on_exit                         -> "ok"
+ *   expect                 expect_stopped (the PC ended the game)   -> "ok"
  *   tick GAME T            sv_wd_tick (GAME -1, 0, 1)              -> "tick=R relaunches=N watch=S"
+ *                          (R: 0 none, 1 relaunch, 2 reboot)
+ *   ladder STEP HAVE       sv_ladder_next(STEP, HAVE) (STEP -1 = start) -> "ladder=NEXT name wait_s"
+ *   rb NOW WIN MAX T...    sv_rb_count / sv_rb_allowed             -> "rb count=C allowed=0|1"
+ *   rbfmt NOW WIN CAP T... sv_rb_format                            -> "rbfmt=LEN a,b,c"
  *   kv ARGS|KEY|DEF        sv_kv_int                               -> "kv=V"
  *   word ARGS|WORD         sv_has_word                             -> "word=0|1"
  *   largs SWITCHES|N       sv_launch_args_text into N bytes        -> "largs=LEN text"
@@ -62,6 +68,42 @@ int main(void) {
         } else if (strcmp(line, "hb") == 0 && sscanf(rest, "%llu %llu %llu", &a, &b, &c) == 3) {
             sv_wd_heartbeat(&w, (uint32_t)a, (uint32_t)b, c);
             puts("ok");
+        } else if (strcmp(line, "exitrel") == 0) {
+            w.relaunch_on_exit = strtoul(rest, NULL, 0) != 0;
+            puts("ok");
+        } else if (strcmp(line, "expect") == 0) {
+            w.expect_stopped = true;
+            puts("ok");
+        } else if (strcmp(line, "ladder") == 0) {
+            long long s = 0, have = 0;
+            if (sscanf(rest, "%lld %lld", &s, &have) != 2) {
+                puts("error=bad ladder");
+                continue;
+            }
+            int n = sv_ladder_next((int)s, have != 0);
+            printf("ladder=%d %s %u\n", n, sv_step_name(n), (unsigned)sv_step_wait_s(n));
+        } else if (strcmp(line, "rb") == 0 || strcmp(line, "rbfmt") == 0) {
+            unsigned long long now = 0, win = 0, x = 0;
+            int off = 0;
+            if (sscanf(rest, "%llu %llu %llu%n", &now, &win, &x, &off) < 3) {
+                puts("error=bad rb");
+                continue;
+            }
+            uint64_t t[32];
+            size_t n = sv_rb_parse(rest + off, t, 32);
+            if (strcmp(line, "rb") == 0) {
+                printf("rb count=%u allowed=%d\n", (unsigned)sv_rb_count(t, n, now, (uint32_t)win),
+                       sv_rb_allowed(t, n, now, (uint32_t)x, (uint32_t)win) ? 1 : 0);
+            } else {
+                char out[256];
+                int len = sv_rb_format(t, n, now, (uint32_t)win, out, x < sizeof(out) ? (size_t)x : sizeof(out));
+                for (char* c = out; *c != '\0'; c++) {
+                    if (*c == '\n') {
+                        *c = ',';
+                    }
+                }
+                printf("rbfmt=%d %s\n", len, len < 0 ? "" : out);
+            }
         } else if (strcmp(line, "tick") == 0) {
             long long g = 0;
             if (sscanf(rest, "%lld %llu", &g, &b) != 2) {

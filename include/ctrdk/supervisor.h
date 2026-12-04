@@ -36,6 +36,15 @@ extern "C" {
  *   token=<text>      shared secret, checked as devupdate checks its token
  *   watch=N           watchdog armed at start with N s (default 0: off until the PC arms it)
  *   max_relaunches=N  automatic relaunches per push (default 2)
+ *   recover=0|1       the watchdog may reboot the console when a running game does not move (default 1; 0: it
+ *                     logs and disarms). A game that still runs is never ended; the ladder is NS_RebootToTitle,
+ *                     APT_HardwareResetAsync, PTMSYSM_RebootAsync, svcKernelSetState(7)
+ *   reboot_max=N      ladder runs per reboot_window_s, counted in sdmc:/3ds/ctrdk/sv_reboots.txt (default 3)
+ *   reboot_window_s=N the window in seconds (default 1800)
+ *   relaunch_on_exit=0|1  relaunch a game whose process is gone (default 0: a clean exit to HOME stays)
+ *   resume=0|1        after a ladder reboot, launch the game again with its last switches (default 1; needs the
+ *                     supervisor to start after the reboot: the game's ensure(), or autostart)
+ * State on the SD, written only on state changes: sv_state.txt (current), sv_crumbs.log (history).
  *   terminate_ms=N    PM's grace before it ends the game by force (default 3000)
  *   gpureset=0|1|2    between terminate and launch: 0 off, 1 ResetGpuCore only, 2 also with the
  *                     GPU right (default 2)
@@ -119,6 +128,7 @@ int32_t ctrdk_supervisor_stage(char* out, size_t n);
 #define CTRDK_SV_HB_PAUSED 1u   /* a menu or an update holds the game loop (never "hung") */
 #define CTRDK_SV_HB_LOADING 2u  /* a load (the watchdog limit is 4 times longer) */
 #define CTRDK_SV_HB_RECOVERY 4u /* the crash screen waits for the PC (never "hung") */
+/* Before its first heartbeat after a launch, a game also gets the 4 times longer limit. */
 
 /* ---- Boot safety (docs/CTR_DEVKIT_PLAN.md "Supervisor: boot safety") ----
  *

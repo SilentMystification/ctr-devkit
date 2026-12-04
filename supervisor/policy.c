@@ -18,12 +18,15 @@ void sv_wd_arm(SvWatch* w, uint32_t secs, uint64_t now_ms) {
     w->watch_s = secs;
     w->relaunches = 0;
     w->change_ms = now_ms;
+    w->launch_ms = now_ms;
 }
 
 void sv_wd_launched(SvWatch* w, uint64_t now_ms) {
     w->beats = 0;
     w->flags = 0;
     w->change_ms = now_ms;
+    w->launch_ms = now_ms;
+    w->expect_stopped = false;
 }
 
 void sv_wd_pushed(SvWatch* w, uint64_t now_ms) {
@@ -34,6 +37,9 @@ void sv_wd_pushed(SvWatch* w, uint64_t now_ms) {
 void sv_wd_heartbeat(SvWatch* w, uint32_t frame, uint32_t flags, uint64_t now_ms) {
     if (w->beats == 0 || frame != w->frame) {
         w->change_ms = now_ms;
+        if (w->relaunches > 0 && w->beats > 0 && now_ms > w->launch_ms && now_ms - w->launch_ms >= SV_RECOVERY_HEALTHY_MS) {
+            w->relaunches = 0; /* it has run well for a long time: the next trouble is a new one */
+        }
     }
     w->frame = frame;
     w->flags = flags;
@@ -43,27 +49,151 @@ void sv_wd_heartbeat(SvWatch* w, uint32_t frame, uint32_t flags, uint64_t now_ms
 
 uint64_t sv_wd_stale_ms(const SvWatch* w, uint64_t now_ms) { return now_ms > w->change_ms ? now_ms - w->change_ms : 0; }
 
+static uint64_t limit_ms(const SvWatch* w) {
+    uint64_t limit = (uint64_t)w->watch_s * 1000u;
+    if (w->beats == 0 || (w->flags & SV_HB_LOADING)) {
+        limit *= SV_LOADING_FACTOR; /* before the first heartbeat the game is starting: a load */
+    }
+    return limit;
+}
+
+bool sv_wd_due(const SvWatch* w, uint64_t now_ms) {
+    return w->watch_s != 0 && sv_wd_stale_ms(w, now_ms) >= limit_ms(w);
+}
+
 int sv_wd_tick(SvWatch* w, int game, uint64_t now_ms) {
-    if (w->watch_s == 0 || game == SV_GAME_STOPPED) {
+    if (w->watch_s == 0) {
         return SV_WD_NONE;
+    }
+    if (w->expect_stopped) {
+        if (game == SV_GAME_STOPPED) {
+            return SV_WD_NONE; /* the PC ended it */
+        }
+        if (game == SV_GAME_RUNNING) {
+            w->expect_stopped = false; /* it runs again (started by hand): watch it */
+            w->beats = 0;
+            w->change_ms = now_ms;
+            return SV_WD_NONE;
+        }
+    }
+    if (game == SV_GAME_STOPPED) {
+        if (!w->relaunch_on_exit || now_ms < w->launch_ms + SV_EXIT_GRACE_MS) {
+            return SV_WD_NONE; /* it ended; the PC decides (a clean exit to HOME stays) */
+        }
+        if (w->relaunches < w->max_relaunches) {
+            w->relaunches++;
+            return SV_WD_RELAUNCH;
+        }
+        return SV_WD_REBOOT; /* relaunches did not keep it alive */
     }
     if (w->beats > 0 && (w->flags & (SV_HB_PAUSED | SV_HB_RECOVERY))) {
         w->change_ms = now_ms; /* a paused or recovering game is never hung */
         return SV_WD_NONE;
     }
-    uint64_t limit = (uint64_t)w->watch_s * 1000u;
-    if (w->beats > 0 && (w->flags & SV_HB_LOADING)) {
-        limit *= SV_LOADING_FACTOR;
-    }
-    if (sv_wd_stale_ms(w, now_ms) < limit) {
+    if (!sv_wd_due(w, now_ms)) {
         return SV_WD_NONE;
     }
-    if (w->relaunches >= w->max_relaunches) {
-        w->watch_s = 0;
-        return SV_WD_GIVE_UP;
+    if (game == SV_GAME_UNKNOWN && w->relaunches < w->max_relaunches) {
+        w->relaunches++;
+        return SV_WD_RELAUNCH; /* no process list: the old path */
     }
-    w->relaunches++;
-    return SV_WD_RELAUNCH;
+    return SV_WD_REBOOT;
+}
+
+/* ---- Reboot ladder ---- */
+
+int sv_ladder_next(int step, bool have_game) {
+    int n = step + 1;
+    if (n < 0) {
+        n = 0;
+    }
+    if (n == SV_STEP_NS && !have_game) {
+        n++;
+    }
+    return n < SV_STEP_COUNT ? n : SV_STEP_NONE;
+}
+
+const char* sv_step_name(int step) {
+    switch (step) {
+    case SV_STEP_NS: return "NS_RebootToTitle";
+    case SV_STEP_APT: return "APT_HardwareResetAsync";
+    case SV_STEP_PTM: return "PTMSYSM_RebootAsync";
+    case SV_STEP_KERNEL: return "svcKernelSetState(7)";
+    default: return "none";
+    }
+}
+
+uint32_t sv_step_wait_s(int step) {
+    switch (step) {
+    case SV_STEP_NS: return 20;
+    case SV_STEP_APT: return 15;
+    default: return 10;
+    }
+}
+
+#define SV_RB_CLOCK_MIN 1000000000ull /* below this the RTC reads as unset */
+#define SV_RB_KEEP 16
+
+uint32_t sv_rb_count(const uint64_t* t, size_t n, uint64_t now_s, uint32_t window_s) {
+    uint32_t c = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (now_s < SV_RB_CLOCK_MIN || t[i] < SV_RB_CLOCK_MIN || t[i] + window_s > now_s) {
+            c++;
+        }
+    }
+    return c;
+}
+
+bool sv_rb_allowed(const uint64_t* t, size_t n, uint64_t now_s, uint32_t max, uint32_t window_s) {
+    return sv_rb_count(t, n, now_s, window_s) < max;
+}
+
+size_t sv_rb_parse(const char* text, uint64_t* out, size_t max) {
+    size_t n = 0;
+    const char* p = text;
+    while (p != NULL && *p != '\0' && n < max) {
+        while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') {
+            p++;
+        }
+        if (*p < '0' || *p > '9') {
+            break;
+        }
+        char* end = NULL;
+        out[n++] = strtoull(p, &end, 10);
+        p = end;
+    }
+    return n;
+}
+
+int sv_rb_format(const uint64_t* t, size_t n, uint64_t now_s, uint32_t window_s, char* out, size_t cap) {
+    size_t used = 0;
+    uint64_t keep[SV_RB_KEEP];
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (sv_rb_count(&t[i], 1, now_s, window_s) == 1) {
+            if (k == SV_RB_KEEP - 1) { /* full: drop the oldest */
+                memmove(keep, keep + 1, (k - 1) * sizeof(keep[0]));
+                k--;
+            }
+            keep[k++] = t[i];
+        }
+    }
+    if (k == SV_RB_KEEP) {
+        memmove(keep, keep + 1, (k - 1) * sizeof(keep[0]));
+        k--;
+    }
+    keep[k++] = now_s;
+    if (cap > 0) {
+        out[0] = '\0';
+    }
+    for (size_t i = 0; i < k; i++) {
+        int w = snprintf(out + used, cap > used ? cap - used : 0, "%llu\n", (unsigned long long)keep[i]);
+        if (w < 0 || used + (size_t)w >= cap) {
+            return -1;
+        }
+        used += (size_t)w;
+    }
+    return (int)used;
 }
 
 /* ---- Text ---- */
