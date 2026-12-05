@@ -204,6 +204,11 @@ void crash_wd_quiesce(void);
  * stops last, so the exit is guarded until then. Call it after the last step that could hang. */
 int crash_stop_threads(unsigned timeout_ms);
 int crash_wd_held(void);
+/* Test only (a Debug-mode switch): pretend the app is suspended (HOME Menu, sleep). Every watchdog, progress, boot and
+ * health check and every crash-screen timeout then takes the same exemption as a real suspend (crash_away). */
+void crash_test_away(bool on);
+/* 1 while the app is suspended (HOME Menu, an applet, sleep) or a test pretends so: no frames is then not a hang. */
+int crash_away(void);
 /* Call from a thread that keeps ticking while the game thread may not (the vblank thread). */
 void crash_wd_alive(void);
 uint32_t crash_frame_count(void);
