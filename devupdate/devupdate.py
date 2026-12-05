@@ -855,18 +855,43 @@ def files_get_range(args, remote, offset, length=None):
 class LogTail:
     """A growing remote file followed by offset: keeps the bytes fetched so far in .data and asks the console only
     for what comes after them. Only whole lines are kept (the last line without a newline waits for the next poll)
-    unless partial=True. If the file got smaller than the offset, it was recreated: start again at 0."""
+    unless partial=True. If the file got smaller than the offset, it was recreated: start again at 0.
+    A run of bytes that the console's RAM log no longer holds comes back as one note "[log: N bytes lost]" padded
+    with spaces. It is not copied (it can be many MB, e.g. after the PC slept): .data gets the note line only and
+    .skip counts the bytes left out, so the offset in the file is len(.data) + .skip."""
+
+    LOST_RE = re.compile(rb"\[log: (\d+) bytes lost\]")
 
     def __init__(self, remote="@/latest.log", data=b""):
-        self.remote, self.data, self.reset, self.total = remote, data, False, 0
+        self.remote, self.data, self.reset, self.total, self.skip = remote, data, False, 0, 0
+
+    @property
+    def off(self):
+        """The offset in the remote file that .data (with the skipped lost bytes) reaches."""
+        return len(self.data) + self.skip
+
+    def _take_lost(self, new):
+        """If new starts with a lost-bytes note: the whole lost run (N bytes) is left out. Returns the one-line note
+        plus the bytes after the run (b"" after the note if the chunk ended inside the run), and adds the bytes that
+        are not stored to .skip. Other chunks come back unchanged."""
+        m = self.LOST_RE.match(new)
+        if m is None:
+            return new
+        n = int(m.group(1))
+        note = b"[log: %d bytes lost]\n" % n
+        if n < len(note):
+            return new
+        self.skip += n - len(note)
+        return note + (new[n:] if len(new) > n else b"")
 
     def poll(self, args, partial=False):
         """Fetch the new bytes; returns them (b"" if none). self.reset says the whole copy was replaced."""
         self.reset = False
-        new, self.total = files_get_range(args, self.remote, len(self.data))
-        if self.total < len(self.data):
-            self.reset, self.data = True, b""
+        new, self.total = files_get_range(args, self.remote, self.off)
+        if self.total < self.off:
+            self.reset, self.data, self.skip = True, b"", 0
             new, self.total = files_get_range(args, self.remote, 0)
+        new = self._take_lost(new)
         if new and not partial:
             new = new[:new.rfind(b"\n") + 1]
         self.data += new
@@ -898,7 +923,7 @@ class LogFeed(LogTail):
 
     def restart(self):
         """Drop the copy (a new run starts): the next poll fetches from 0. The socket stays."""
-        self.data, self.pend, self.reset, self.total = b"", b"", False, 0
+        self.data, self.pend, self.reset, self.total, self.skip = b"", b"", False, 0, 0
         self.pend_off = 0
 
     def _connect(self, args):
@@ -929,6 +954,28 @@ class LogFeed(LogTail):
             got += chunk
         return got, True
 
+    SEQ_RE = re.compile(rb"^#(\d+) ", re.M)
+
+    def _stream_ok(self, chunk):
+        """The game numbers its lines #N. A chunk from the socket must continue the copy: its first line starts at a line
+        start with a number near the last one held, and the numbers inside rise without a jump. Threads may swap two
+        neighbouring numbers, so a small step is allowed. False = bytes of the stream are missing."""
+        tail = self.data[-4096:]
+        last = None
+        for m in self.SEQ_RE.finditer(tail):
+            last = int(m.group(1))
+        if last is None:
+            return True  # nothing numbered held yet (or only notes): nothing to compare with
+        if not chunk.startswith(b"#"):
+            return False
+        top = last
+        for m in self.SEQ_RE.finditer(chunk):
+            n = int(m.group(1))
+            if n > top + 4 or n < top - 32:
+                return False
+            top = max(top, n)
+        return True
+
     def poll(self, args, partial=False):
         if not self.live_port:
             return super().poll(args, partial)
@@ -954,13 +1001,18 @@ class LogFeed(LogTail):
             self.pend += got
             self.rbuf = b""
         if self.have_hello and self.pend:
-            if self.pend_off > len(self.data):  # a hole between the copy and the stream: range read fills it
+            if self.pend_off > self.off:  # a hole between the copy and the stream: range read fills it
                 new += super().poll(args, partial)
-            skip = len(self.data) - self.pend_off
+            skip = self.off - self.pend_off
             if skip > 0:
                 self.pend, self.pend_off = self.pend[skip:], self.pend_off + min(skip, len(self.pend))
-            if self.pend and self.pend_off == len(self.data):
+            if self.pend and self.pend_off == self.off:
                 chunk = self.pend if partial else self.pend[:self.pend.rfind(b"\n") + 1]
+                if chunk and not self._stream_ok(chunk):
+                    # the stream lost bytes (a partial send in the game): the RAM log is the truth, read from it
+                    self.close()
+                    self.pend, self.pend_off = b"", 0
+                    return new + super().poll(args, partial)
                 self.data += chunk
                 self.pend, self.pend_off = self.pend[len(chunk):], self.pend_off + len(chunk)
                 new += chunk

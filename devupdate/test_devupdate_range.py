@@ -113,6 +113,34 @@ class RangeTests(unittest.TestCase):
         t.poll(self.args)
         self.assertEqual((t.data, t.reset), (b"q\n", True))
 
+    def test_lost_run_is_skipped_not_copied(self):
+        """The console answers bytes its RAM log no longer holds as "[log: N bytes lost]" + spaces. A chunk of that
+        (also one with no newline: an older game) must not stall the reader, and N bytes are not copied."""
+        n = 5000
+        note = b"[log: %d bytes lost]" % n
+        lost = note + b" " * (n - len(note))
+        self.log(lost + b"#9 after\n#10 more\n")
+        t = du.LogTail()
+        t.poll(self.args)
+        self.assertEqual(t.data, b"[log: 5000 bytes lost]\n#9 after\n#10 more\n")
+        self.assertEqual(t.off, n + len(b"#9 after\n#10 more\n"))
+        self.log(lost + b"#9 after\n#10 more\n#11 x\n")
+        t.poll(self.args)
+        self.assertTrue(t.data.endswith(b"#10 more\n#11 x\n"))
+
+    def test_lost_run_longer_than_one_read(self):
+        n = 100000
+        note = b"[log: %d bytes lost]" % n
+        self.log(note + b" " * (n - len(note)) + b"#1 x\n")
+        t = du.LogTail()
+        orig = du.files_get_range
+        du.files_get_range = lambda a, r, off, length=None: (lambda d: (d[0][:4096], d[1]))(orig(a, r, off, length))
+        self.addCleanup(lambda: setattr(du, "files_get_range", orig))
+        t.poll(self.args)  # the first read holds only the start of the lost run: the whole run is skipped
+        self.assertEqual(t.off, n)
+        t.poll(self.args)
+        self.assertEqual(t.data, b"[log: 100000 bytes lost]\n#1 x\n")
+
     def test_old_console_without_ranges_still_works(self):
         self.srv.old_console = True
         self.log(b"a\nb\nc\n")
@@ -169,6 +197,21 @@ class LiveFeedTests(RangeTests):
         self.push(b"\ne\n")
         self.assertEqual(f.poll(self.args), b"d\ne\n")
         self.assertEqual(f.data, b"a\nb\nc\nd\ne\n")
+
+    def test_stream_with_missing_bytes_is_dropped_for_the_ram_log(self):
+        self.log(b"#1 a\n#2 b\n#3 c\n#4 d\n#5 e\n#6 f\n#7 g\n#8 h\n#9 i\n#10 j\n")
+        f = du.LogFeed(live_port=self.port)
+        self.addCleanup(f.close)
+        f.poll(self.args)
+        self.assertEqual(f.data, self.srv.files["latest.log"][:len(f.data)])
+        self.assertTrue(self.ready.wait(2))
+        have = len(f.data)
+        # the game's send lost the lines #11 to #19: the stream goes on with #20 at the same offset
+        self.push(b"@@ livelog offset %d\n#20 skipped ahead\n" % have)
+        self.log(self.srv.files["latest.log"] + b"#11 k\n#12 l\n#13 m\n#14 n\n#15 o\n#16 p\n#17 q\n#18 r\n#19 s\n#20 t\n")
+        f.poll(self.args)
+        self.assertEqual(f.data, self.srv.files["latest.log"])
+        self.assertIn(b"#15 o\n", f.data)
 
     def test_hole_is_read_over_devupdate(self):
         self.log(b"1\n2\n3\n4\n")
