@@ -84,8 +84,20 @@ typedef enum {
     CRASH_EXIT_WATCHDOG = 1,      /* a deadline of the report or of an exit passed, or the monitor could not report */
     CRASH_EXIT_RECOVERY = 2,      /* the recovery service ends the process */
     CRASH_EXIT_RECOVERY_CHAINLOAD = 3, /* ... and starts the next title (the chainloader is set) */
-    CRASH_EXIT_START = 4          /* START on the crash screen */
+    CRASH_EXIT_START = 4,         /* START on the crash screen */
+    CRASH_EXIT_HANG = 5,          /* a hang report for "no frame" ended: key, timeout or the recovery bound */
+    CRASH_EXIT_HANG_SLOW = 7,     /* ... for "too few frames in the window" */
+    CRASH_EXIT_HANG_BOOT = 8,     /* ... for "no frame since start" */
+    CRASH_EXIT_RECOVERY_TIMEOUT = 6, /* recovery mode waited recovery_wait_seconds and nobody asked for an exit */
+    CRASH_EXIT_APP_HANG = 16      /* + the code of CrashHealth: a hang the app's health check found (16 + code) */
 } CrashExitWhy;
+
+/* The app's health check (CrashConfig.health): one call per second from the monitor thread. */
+typedef struct {
+    int code;        /* out: > 0 names the hang class (the exit request carries CRASH_EXIT_APP_HANG + code) */
+    int no_io;       /* out: the card is suspected: the report writes no file and does no sync (ring and screen only) */
+    char detail[120]; /* out: one line for the report */
+} CrashHealth;
 
 typedef struct {
     const char* app_name;    /* crash screen title: "<app_name> crashed" */
@@ -97,7 +109,7 @@ typedef struct {
     /* Informational messages (not reports): level 0 error, 1 warning, 2 info. */
     void (*log)(int level, const char* text, void* user);
     int watchdog_seconds;    /* hang limit; 0 = no hang detection (report deadlines still apply) */
-    int screen_wait_seconds; /* crash screen timeout; 0 = 300, negative = no wait */
+    int screen_wait_seconds; /* crash screen timeout; 0 = 300, negative = no wait (the exit follows at once) */
     /* true: svcBreak is turned into a report (needs -Wl,--wrap=svcBreak).
      * false: a wrapped svcBreak goes to the real one. */
     bool wrap_svcbreak;
@@ -140,6 +152,22 @@ typedef struct {
     /* Clock of the library's deadlines (guard, report, exit), in ms. NULL: the uptime. An app gives its owned-time
      * clock, so HOME, an applet and sleep are not counted (a deadline must not fire while the GPU is released). */
     uint32_t (*owned_ms)(void* user);
+    /* Progress watchdog (all in the monitor thread, which depends on no app thread, no log and no GPU):
+     * slow_window_seconds > 0: when fewer than slow_min_frames frame-progress calls happen in a window of that length
+     * (a held watchdog, an inactive app and a suspend restart the window) the process is hung, though frames still move.
+     * boot_limit_seconds > 0: no frame at all for that long after start is a hang as well (0 = not checked). */
+    int slow_window_seconds;
+    int slow_min_frames;
+    int boot_limit_seconds;
+    /* The app's own health check, called once per second while the watchdog is armed (not held, app active, not
+     * asleep). It must only read counters (no locks, no I/O). Return nonzero for a hang and fill *out. NULL: none. */
+    int (*health)(CrashHealth* out, void* user);
+    /* Screen wait of a hang report in seconds (0 = 30, negative = none). A crash uses screen_wait_seconds. */
+    int hang_wait_seconds;
+    /* Recovery mode (the updater's server stays up) ends after this many seconds with CRASH_EXIT_RECOVERY_TIMEOUT
+     * (0 = 600). A running request (recovery_busy true) extends it. */
+    int recovery_wait_seconds;
+    bool (*recovery_busy)(void* user);
 } CrashConfig;
 
 /* crash_setup + crash_start. */

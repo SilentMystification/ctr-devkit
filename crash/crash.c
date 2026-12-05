@@ -89,6 +89,10 @@ static volatile int s_waiting;       /* the crashed thread is in the crash scree
 static volatile int s_deadline_exit; /* the running deadline belongs to an exit (it ends the process) */
 static volatile int s_wd_takeover;   /* recovery: the crashed thread missed its deadline, the watchdog polls START */
 static volatile int s_apt_sleep;     /* the console sleeps (lid closed): no frames is not a hang */
+static volatile int s_hang_kind;     /* the hang report that runs: 1 no frame, 2 too few frames, 3 no frame since start, 4 the app's health check */
+static CrashHealth s_hang_health;    /* kind 4: what the app reported */
+static volatile int s_report_noio;   /* the card is suspected (kind 4 with no_io): no report file, no sync */
+static int s_slow_frames, s_slow_secs; /* kind 2: the numbers for the report text */
 
 static u32 uptime_ms(void) { return (u32)((svcGetSystemTick() - s_boot_tick) / TICKS_PER_MS); }
 /* The clock of every deadline here (guard, report, exit): the app's owned clock when it gave one (CrashConfig.owned_ms:
@@ -292,7 +296,7 @@ static void emit_line(const char* s, int n) {
     if (s_cfg.line_sink != NULL) {
         s_cfg.line_sink(s, n, s_cfg.user);
     }
-    if (s_cfg.report_path != NULL) {
+    if (s_cfg.report_path != NULL && !s_report_noio) {
         if (s_report_fd < 0) {
             s_report_fd = open(s_cfg.report_path, O_WRONLY | O_CREAT | O_APPEND, 0666);
         }
@@ -306,7 +310,7 @@ static void emit_line(const char* s, int n) {
 }
 
 static void report_sync(void) {
-    if (s_report_fd >= 0) {
+    if (s_report_fd >= 0 && !s_report_noio) {
         fsync(s_report_fd);
     }
 }
@@ -793,14 +797,35 @@ static bool crash_screen_draw_bounded(const CrashInfo* ci, bool recovery) {
     return s_draw_done != 0;
 }
 
-/* Until START, the timeout (none in recovery) or crash_recovery_exit(). A fixed 16 ms sleep, not
+/* The recovery wait is bounded: after rec_s seconds with no running request (CrashConfig.recovery_busy) it is over.
+ * A busy request restarts the clock. start is a tick, advanced here. */
+static bool recovery_wait_over(u64 start_tick, int rec_s) {
+    static u64 s_rec_base;
+    if (s_rec_base < start_tick) {
+        s_rec_base = start_tick;
+    }
+    if (s_cfg.recovery_busy != NULL && s_cfg.recovery_busy(s_cfg.user)) {
+        s_rec_base = svcGetSystemTick();
+        return false;
+    }
+    return svcGetSystemTick() - s_rec_base > (u64)rec_s * SYSCLOCK_ARM11;
+}
+
+/* Until START, the timeout (recovery: recovery_wait_seconds) or crash_recovery_exit(). A fixed 16 ms sleep, not
  * gspWaitForVBlank (one waiter per vblank event, shared with the app) and, after a hang, not aptMainLoop
  * (citro3d's suspend hook would wait for the GX queue: HOME is ignored then). */
-static void crash_screen_wait(bool recovery, bool apt) {
+static void crash_screen_wait(bool recovery, bool apt, bool hang) {
     int wait_s = s_cfg.screen_wait_seconds == 0 ? 300 : s_cfg.screen_wait_seconds;
+    if (hang) {
+        wait_s = s_cfg.hang_wait_seconds == 0 ? 30 : s_cfg.hang_wait_seconds;
+    }
+    int rec_s = s_cfg.recovery_wait_seconds > 0 ? s_cfg.recovery_wait_seconds : 600;
     u64 start = svcGetSystemTick();
     s_waiting = 1;
     for (;;) {
+        if (wait_s < 0 && !recovery) {
+            break; /* no wait asked for: the exit follows at once */
+        }
         if (apt && !aptMainLoop()) {
             break;
         }
@@ -808,7 +833,15 @@ static void crash_screen_wait(bool recovery, bool apt) {
         if (hidKeysDown() & KEY_START) {
             break;
         }
-        if (recovery ? s_recovery_exit != 0 : svcGetSystemTick() - start > (u64)wait_s * SYSCLOCK_ARM11) {
+        if (recovery) {
+            if (s_recovery_exit != 0) {
+                break;
+            }
+            if (recovery_wait_over(start, rec_s)) {
+                s_exit_why = CRASH_EXIT_RECOVERY_TIMEOUT;
+                break;
+            }
+        } else if (svcGetSystemTick() - start > (u64)wait_s * SYSCLOCK_ARM11) {
             break;
         }
         svcSleepThread(16666667LL);
@@ -840,6 +873,17 @@ static void dump_screen(const char* prefix, gfxScreen_t scr, const char* name) {
         }
     }
     fclose(f);
+}
+
+/* The exit reason of the hang report that runs (0 = a crash). */
+static int hang_why(void) {
+    switch (s_hang_kind) {
+    case 1: return CRASH_EXIT_HANG;
+    case 2: return CRASH_EXIT_HANG_SLOW;
+    case 3: return CRASH_EXIT_HANG_BOOT;
+    case 4: return CRASH_EXIT_APP_HANG + s_hang_health.code;
+    default: return CRASH_EXIT_HANG;
+    }
 }
 
 static void crash_report(CrashInfo* ci, int thread_dump_stuck) {
@@ -955,7 +999,10 @@ static void crash_report(CrashInfo* ci, int thread_dump_stuck) {
         gfxSwapBuffers();
     }
     STAGE("waiting");
-    crash_screen_wait(recovery, apt);
+    crash_screen_wait(recovery, apt, thread_dump_stuck != 0);
+    if (thread_dump_stuck && (s_exit_why == CRASH_EXIT_CRASH || s_exit_why == CRASH_EXIT_RECOVERY_TIMEOUT)) {
+        s_exit_why = hang_why();
+    }
     crash_printf("[CRASH] exiting the process");
     STAGE("exit hooks");
     run_hooks(CRASH_STAGE_REPORT_END);
@@ -1041,7 +1088,12 @@ static void hang_report_main(void* arg) {
     CrashInfo ci;
     memset(&ci, 0, sizeof(ci));
     ci.kind = "watchdog";
-    snprintf(ci.detail, sizeof(ci.detail), "no frame for %d s", s_wd_stalled_s);
+    switch (s_hang_kind) {
+    case 2: snprintf(ci.detail, sizeof(ci.detail), "only %d frames in %d s (limit %d)", s_slow_frames, s_slow_secs, s_cfg.slow_min_frames); break;
+    case 3: snprintf(ci.detail, sizeof(ci.detail), "no frame in the first %d s", s_wd_stalled_s); break;
+    case 4: snprintf(ci.detail, sizeof(ci.detail), "health check %d: %s", s_hang_health.code, s_hang_health.detail); break;
+    default: snprintf(ci.detail, sizeof(ci.detail), "no frame for %d s", s_wd_stalled_s); break;
+    }
     int ft = s_frame_thread;
     ci.thread = (ft >= 0 && ft < MAX_THREADS) ? s_stacks[ft].name : "?";
     crash_report(&ci, 1);
@@ -1054,6 +1106,9 @@ static void watchdog_main(void* arg) {
     u32 last_alive = s_wd_alive;
     int stalled = 0;
     u64 prev = svcGetSystemTick();
+    u64 takeover_t0 = 0;
+    int boot_stalled = 0, slow_secs = 0;
+    u32 slow_base = last;
     for (;;) {
         svcSleepThread(s_crash_ms ? 100000000LL : 1000000000LL);
         u64 nowt = svcGetSystemTick();
@@ -1068,6 +1123,18 @@ static void watchdog_main(void* arg) {
         if (s_wd_takeover) {
             /* Recovery mode with a crashed thread that never reached its wait: START still ends the process. */
             hidScanInput();
+            if (takeover_t0 == 0) {
+                takeover_t0 = svcGetSystemTick();
+            }
+            int rec_s = s_cfg.recovery_wait_seconds > 0 ? s_cfg.recovery_wait_seconds : 600;
+            if (recovery_wait_over(takeover_t0, rec_s) && claim_exit()) {
+                static const char m[] = "[CRASH] watchdog: recovery mode waited long enough, ending the process\n";
+                svcOutputDebugString(m, (int)sizeof(m) - 1);
+                s_deadline_exit = 1;
+                s_deadline_ms = (dl_ms() + 4500u) | 1u;
+                s_exit_why = s_hang_kind != 0 ? hang_why() : CRASH_EXIT_RECOVERY_TIMEOUT;
+                crash_exit_process();
+            }
             if ((hidKeysDown() & KEY_START) && claim_exit()) {
                 static const char m[] = "[CRASH] watchdog: START in recovery mode, ending the process\n";
                 svcOutputDebugString(m, (int)sizeof(m) - 1);
@@ -1120,9 +1187,53 @@ static void watchdog_main(void* arg) {
             stalled = 0;
             continue;
         }
-        /* Not armed before the first frame; a suspended app (HOME Menu,
+        /* Not armed before the first frame (the boot check below covers that); a suspended app (HOME Menu,
          * sleep) and a hold (saving) are not hangs. */
-        if (s_cfg.watchdog_seconds <= 0 || now == 0 || now != last || s_wd_hold || !aptIsActive() || s_apt_sleep) {
+        const int exempt = s_cfg.watchdog_seconds <= 0 || s_wd_hold || !aptIsActive() || s_apt_sleep;
+        if (exempt) {
+            slow_secs = 0;
+            slow_base = now;
+            boot_stalled = 0;
+        }
+        int hang = 0;
+        if (!exempt && now == 0) {
+            /* No frame since start: a hang before the first frame. Generous (loads are held, but not all of them). */
+            if (s_cfg.boot_limit_seconds > 0 && ++boot_stalled >= s_cfg.boot_limit_seconds) {
+                s_hang_kind = 3;
+                s_wd_stalled_s = boot_stalled;
+                hang = 1;
+            }
+        } else if (!exempt) {
+            /* Too few frames over a long window is a hang too (progress watchdog), though frames still move. */
+            if (s_cfg.slow_window_seconds > 0 && ++slow_secs >= s_cfg.slow_window_seconds) {
+                u32 got = now - slow_base;
+                slow_secs = 0;
+                slow_base = now;
+                if ((int)got < s_cfg.slow_min_frames) {
+                    s_hang_kind = 2;
+                    s_slow_frames = (int)got;
+                    s_slow_secs = s_cfg.slow_window_seconds;
+                    hang = 1;
+                }
+            }
+        }
+        if (!hang && !exempt && s_cfg.health != NULL) {
+            CrashHealth h;
+            memset(&h, 0, sizeof(h));
+            if (s_cfg.health(&h, s_cfg.user) != 0 && h.code > 0) {
+                s_hang_health = h;
+                s_hang_kind = 4;
+                s_report_noio = h.no_io != 0;
+                hang = 1;
+            }
+        }
+        if (hang) {
+            last = now;
+            last_alive = alive;
+            stalled = 0;
+            goto start_report;
+        }
+        if (exempt || now == 0 || now != last) {
             last = now;
             last_alive = alive;
             stalled = 0;
@@ -1143,7 +1254,9 @@ static void watchdog_main(void* arg) {
         if (++stalled < limit) {
             continue;
         }
+        s_hang_kind = 1;
         s_wd_stalled_s = stalled;
+    start_report:
         s_crash_ms = dl_ms() | 1u; /* the report below is timed from here */
         s_deadline_ms = (s_crash_ms + 5000u) | 1u;
         /* Above the app's worker priorities (0x30 and below): a core-1 thread that spins must not starve the
