@@ -813,7 +813,11 @@ static void hb_main(void* arg) {
         }
         if (session != 0) {
             uint32_t flags = s_hb_flags;
-            if ((devupdate_busy != NULL && devupdate_busy()) || s_hb_susp != 0) {
+            /* !aptIsActive(): libctru's own APT thread has seen HOME, an applet, the power menu or the lid. It is true at
+             * once, while s_hb_susp is set by the hooks that run on the game thread only at its next aptMainLoop: a game
+             * thread that is inside a load or a long wait when HOME is pressed would otherwise let the supervisor's
+             * timer run for the whole stay. */
+            if ((devupdate_busy != NULL && devupdate_busy()) || s_hb_susp != 0 || !aptIsActive()) {
                 flags |= CTRDK_SV_HB_PAUSED;
             }
             if (devupdate_in_recovery != NULL && devupdate_in_recovery()) {

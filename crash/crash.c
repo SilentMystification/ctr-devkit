@@ -168,6 +168,13 @@ void crash_wd_progress(void) {
     crashtest_frame();
 }
 
+/* The app is away: the HOME Menu or an applet has the screen (libctru's live APT status, set by its own event thread,
+ * so true at once, before the game thread's hook runs), the lid is closed, or a test pretends. Every timer that could
+ * end a run while the user is away (hang checks, the crash screen's and recovery's timeouts) stands still then. */
+static volatile int s_test_away;
+void crash_test_away(bool on) { s_test_away = on ? 1 : 0; }
+int crash_away(void) { return !aptIsActive() || s_apt_sleep || s_test_away; }
+
 void crash_wd_hold(bool on) {
     if (on) {
         __atomic_fetch_add(&s_wd_hold, 1, __ATOMIC_RELAXED);
@@ -804,8 +811,8 @@ static bool recovery_wait_over(u64 start_tick, int rec_s) {
     if (s_rec_base < start_tick) {
         s_rec_base = start_tick;
     }
-    if (s_cfg.recovery_busy != NULL && s_cfg.recovery_busy(s_cfg.user)) {
-        s_rec_base = svcGetSystemTick();
+    if ((s_cfg.recovery_busy != NULL && s_cfg.recovery_busy(s_cfg.user)) || crash_away()) {
+        s_rec_base = svcGetSystemTick(); /* a running request, or the HOME Menu or sleep: the clock restarts */
         return false;
     }
     return svcGetSystemTick() - s_rec_base > (u64)rec_s * SYSCLOCK_ARM11;
@@ -841,6 +848,8 @@ static void crash_screen_wait(bool recovery, bool apt, bool hang) {
                 s_exit_why = CRASH_EXIT_RECOVERY_TIMEOUT;
                 break;
             }
+        } else if (crash_away()) {
+            start = svcGetSystemTick(); /* HOME Menu or sleep: the wait for START does not run down */
         } else if (svcGetSystemTick() - start > (u64)wait_s * SYSCLOCK_ARM11) {
             break;
         }
@@ -1189,7 +1198,7 @@ static void watchdog_main(void* arg) {
         }
         /* Not armed before the first frame (the boot check below covers that); a suspended app (HOME Menu,
          * sleep) and a hold (saving) are not hangs. */
-        const int exempt = s_cfg.watchdog_seconds <= 0 || s_wd_hold || !aptIsActive() || s_apt_sleep;
+        const int exempt = s_cfg.watchdog_seconds <= 0 || s_wd_hold || crash_away();
         if (exempt) {
             slow_secs = 0;
             slow_base = now;
