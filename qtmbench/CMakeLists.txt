@@ -35,8 +35,10 @@ ctrdk_build_stamp(qtmbench)
 # 0xFD886 is the TTYD port (0xFD88A/0xFD88B its JP/PAL builds), 0xFD887 its
 # probe, 0xFD888/0xFD889 the crash and devupdate examples.
 ctrdk_add_app(qtmbench
-    TITLE "qtmbench"
+    TITLE "ctr-devkit qtmbench"
     DESCRIPTION "New 3DS memory benchmark (QTM, FCRAM, VRAM)"
     UNIQUE_ID 0xFD88C
     PRODUCT_CODE CTR-N-CDKQ
-    RSF "${CMAKE_CURRENT_LIST_DIR}/qtmbench.rsf")
+    RSF "${CMAKE_CURRENT_LIST_DIR}/qtmbench.rsf"
+    ICON "${CMAKE_CURRENT_LIST_DIR}/icon.png"
+    BANNER "${CMAKE_CURRENT_LIST_DIR}/banner.png")

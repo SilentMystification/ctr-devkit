@@ -3,13 +3,16 @@
 #
 # ctrdk_add_app(<target>
 #     TITLE <text> UNIQUE_ID <0x...> PRODUCT_CODE <CTR-N-XXXX>
-#     [DESCRIPTION <text>] [AUTHOR <text>] [OUTPUT_NAME <name>] [RSF <file>])
+#     [DESCRIPTION <text>] [AUTHOR <text>] [OUTPUT_NAME <name>] [RSF <file>]
+#     [ICON <png 48x48>] [BANNER <png 256x128>])
 #
 # Builds <name>.3dsx (devkitPro's 3dsxtool and smdhtool) and, when makerom
 # and bannertool are on PATH, <name>.cia next to the ELF of executable
-# <target>. The art is the placeholder set in cmake/art/; the CIA uses
-# cmake/app.rsf unless RSF names another (e.g. one with New 3DS settings). UNIQUE_ID must be a homebrew-range ID (0xF8000-0xFFFFF)
-# that no other installed title uses.
+# <target>. ICON and BANNER are the target's own pictures (make them with
+# tools/port3ds/make_tool_icons.py); without them the placeholder set in
+# cmake/art/ is used. The CIA uses cmake/app.rsf unless RSF names another
+# (e.g. one with New 3DS settings). UNIQUE_ID must be a homebrew-range ID
+# (0xF8000-0xFFFFF) that no other installed title uses.
 
 # A cache variable, so the functions also find it from a project that pulled
 # ctr-devkit in with add_subdirectory (the standalone example builds).
@@ -18,7 +21,7 @@ find_program(CTRDK_MAKEROM makerom)
 find_program(CTRDK_BANNERTOOL bannertool)
 
 function(ctrdk_add_app target)
-    cmake_parse_arguments(ARG "" "TITLE;UNIQUE_ID;PRODUCT_CODE;DESCRIPTION;AUTHOR;OUTPUT_NAME;RSF" "" ${ARGN})
+    cmake_parse_arguments(ARG "" "TITLE;UNIQUE_ID;PRODUCT_CODE;DESCRIPTION;AUTHOR;OUTPUT_NAME;RSF;ICON;BANNER" "" ${ARGN})
     foreach(req TITLE UNIQUE_ID PRODUCT_CODE)
         if(NOT ARG_${req})
             message(FATAL_ERROR "ctrdk_add_app(${target}): ${req} is required")
@@ -37,10 +40,16 @@ function(ctrdk_add_app target)
         set(ARG_RSF "${CTRDK_CMAKE_DIR}/app.rsf")
     endif()
     set(art "${CTRDK_CMAKE_DIR}/art")
+    if(NOT ARG_ICON)
+        set(ARG_ICON "${art}/icon.png")
+    endif()
+    if(NOT ARG_BANNER)
+        set(ARG_BANNER "${art}/banner.png")
+    endif()
     set(out "${CMAKE_CURRENT_BINARY_DIR}/${ARG_OUTPUT_NAME}")
 
     ctr_generate_smdh(OUTPUT "${out}.smdh" NAME "${ARG_TITLE}" DESCRIPTION "${ARG_DESCRIPTION}"
-        AUTHOR "${ARG_AUTHOR}" ICON "${art}/icon.png")
+        AUTHOR "${ARG_AUTHOR}" ICON "${ARG_ICON}")
     ctr_create_3dsx(${target} OUTPUT "${out}.3dsx" SMDH "${out}.smdh")
 
     if(NOT CTRDK_MAKEROM OR NOT CTRDK_BANNERTOOL)
@@ -49,8 +58,8 @@ function(ctrdk_add_app target)
     endif()
     add_custom_command(
         OUTPUT "${out}.bnr"
-        COMMAND "${CTRDK_BANNERTOOL}" makebanner -i "${art}/banner.png" -a "${art}/banner.wav" -o "${out}.bnr"
-        DEPENDS "${art}/banner.png" "${art}/banner.wav"
+        COMMAND "${CTRDK_BANNERTOOL}" makebanner -i "${ARG_BANNER}" -a "${art}/banner.wav" -o "${out}.bnr"
+        DEPENDS "${ARG_BANNER}" "${art}/banner.wav"
         VERBATIM)
     add_custom_command(
         OUTPUT "${out}.cia"

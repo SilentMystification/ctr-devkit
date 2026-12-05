@@ -24,4 +24,6 @@ ctrdk_add_app(ctrdk_example_crash
     TITLE "ctr-devkit crash"
     DESCRIPTION "ctr-devkit crash handler example"
     UNIQUE_ID 0xFD888
-    PRODUCT_CODE CTR-N-CDKC)
+    PRODUCT_CODE CTR-N-CDKC
+    ICON "${CMAKE_CURRENT_LIST_DIR}/icon.png"
+    BANNER "${CMAKE_CURRENT_LIST_DIR}/banner.png")

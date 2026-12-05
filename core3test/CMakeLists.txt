@@ -19,8 +19,10 @@ target_link_libraries(core3test PRIVATE ctru m)
 ctrdk_build_stamp(core3test)
 
 ctrdk_add_app(core3test
-    TITLE "core3test"
+    TITLE "ctr-devkit core3test"
     DESCRIPTION "ARM11 core 3 and MPCore watchdog tests"
     UNIQUE_ID 0xFD88D
     PRODUCT_CODE CTR-N-CDKC
-    RSF "${CMAKE_CURRENT_LIST_DIR}/core3test.rsf")
+    RSF "${CMAKE_CURRENT_LIST_DIR}/core3test.rsf"
+    ICON "${CMAKE_CURRENT_LIST_DIR}/icon.png"
+    BANNER "${CMAKE_CURRENT_LIST_DIR}/banner.png")

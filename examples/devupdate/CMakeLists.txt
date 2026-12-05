@@ -27,7 +27,9 @@ ctrdk_add_app(ctrdk_example_devupdate
     TITLE "ctr-devkit devupdate"
     DESCRIPTION "ctr-devkit devupdate example and bootstrap"
     UNIQUE_ID 0xFD889
-    PRODUCT_CODE CTR-N-CDKU)
+    PRODUCT_CODE CTR-N-CDKU
+    ICON "${CMAKE_CURRENT_LIST_DIR}/icon.png"
+    BANNER "${CMAKE_CURRENT_LIST_DIR}/banner.png")
 # The same executable as the bootstrap's name.
 add_custom_command(TARGET ctrdk_example_devupdate_3dsx POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy "${CMAKE_CURRENT_BINARY_DIR}/ctrdk-devupdate.3dsx"

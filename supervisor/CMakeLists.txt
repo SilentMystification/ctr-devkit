@@ -39,10 +39,27 @@ ctrdk_build_stamp(ctrdk_supervisor)
 if(CTRDK_MAKEROM)
     set(out "${CMAKE_CURRENT_BINARY_DIR}/ctrdk-supervisor")
     set(rsf "${CMAKE_CURRENT_LIST_DIR}/supervisor.rsf")
+    # The module's own icon and banner (a Base title: the HOME Menu does not list it, the pictures are for the record).
+    ctr_generate_smdh(OUTPUT "${out}.smdh" NAME "ctr-devkit supervisor"
+        DESCRIPTION "ctr-devkit supervisor system module (development)" AUTHOR "ctr-devkit"
+        ICON "${CMAKE_CURRENT_LIST_DIR}/icon.png")
+    set(cxi_pics -icon "${out}.smdh")
+    set(cxi_deps ctrdk_supervisor "${rsf}" "${out}.smdh")
+    if(CTRDK_BANNERTOOL)
+        add_custom_command(
+            OUTPUT "${out}.bnr"
+            COMMAND "${CTRDK_BANNERTOOL}" makebanner -i "${CMAKE_CURRENT_LIST_DIR}/banner.png"
+                    -a "${CTRDK_CMAKE_DIR}/art/banner.wav" -o "${out}.bnr"
+            DEPENDS "${CMAKE_CURRENT_LIST_DIR}/banner.png" "${CTRDK_CMAKE_DIR}/art/banner.wav"
+            VERBATIM)
+        list(APPEND cxi_pics -banner "${out}.bnr")
+        list(APPEND cxi_deps "${out}.bnr")
+    endif()
     add_custom_command(
         OUTPUT "${out}.cxi"
-        COMMAND "${CTRDK_MAKEROM}" -f ncch -rsf "${rsf}" -elf "$<TARGET_FILE:ctrdk_supervisor>" -o "${out}.cxi"
-        DEPENDS ctrdk_supervisor "${rsf}"
+        COMMAND "${CTRDK_MAKEROM}" -f ncch -rsf "${rsf}" -elf "$<TARGET_FILE:ctrdk_supervisor>"
+                ${cxi_pics} -o "${out}.cxi"
+        DEPENDS ${cxi_deps}
         VERBATIM
         COMMENT "Building ctrdk-supervisor.cxi")
     add_custom_command(
@@ -65,5 +82,5 @@ target_link_libraries(ctrdk_supervisor_app PRIVATE ctrdk_supervisor_client ctru 
 ctrdk_build_stamp(ctrdk_supervisor_app)
 set(app_out "${CMAKE_CURRENT_BINARY_DIR}/ctrdk-supervisor-app")
 ctr_generate_smdh(OUTPUT "${app_out}.smdh" NAME "ctr-devkit supervisor (app)"
-    DESCRIPTION "supervisor protocol test build" AUTHOR "ctr-devkit" ICON "${CTRDK_CMAKE_DIR}/art/icon.png")
+    DESCRIPTION "supervisor protocol test build" AUTHOR "ctr-devkit" ICON "${CMAKE_CURRENT_LIST_DIR}/icon.png")
 ctr_create_3dsx(ctrdk_supervisor_app OUTPUT "${app_out}.3dsx" SMDH "${app_out}.smdh")
