@@ -17,7 +17,7 @@
  * selects Luma3DS's exception dump folder sdmc:/luma/dumps, read-only too
  * (arm11/ and arm9/ crash_dump_*.dmp: `devupdate.py luma-dumps`). "@ctrdk/" selects
  * sdmc:/3ds/ctrdk (read-only) and "@sd/" the whole SD card: get and ls anywhere (e.g. @sd/boot.firm),
- * put and rm only under k_sd_writable (luma/payloads/, luma/watchdog_probe, cias/, 3ds/core3test/, 3ds/ctrdk/).
+ * put and rm only under k_sd_writable (luma/payloads/, luma/watchdog_probe, luma/ctrdk/, cias/, 3ds/core3test/, 3ds/ctrdk/).
  * The app may serve a read-only path from memory instead (DevUpdateConfig.virtual_read, e.g. a log that is not on the card).
  */
 #include <dirent.h>
@@ -197,7 +197,7 @@ bool du_rel_ok(const char* rel) {
 #define CTRDK_DIR "sdmc:/3ds/ctrdk"
 static const char k_sd_root[] = "sdmc:"; /* "@sd/<path>": any file on the SD card, get and ls; put and rm only under k_sd_writable */
 /* "@sd/" put and rm: only these SD folders (payloads, CIAs to install, ctr-devkit tool folders) */
-static const char* const k_sd_writable[] = {"luma/payloads/", "luma/watchdog_probe", "cias/", "3ds/core3test/",
+static const char* const k_sd_writable[] = {"luma/payloads/", "luma/watchdog_probe", "luma/ctrdk/", "cias/", "3ds/core3test/",
                                             "3ds/ctrdk/"};
 static const char* s_wr_root; /* this request writes under the SD root ("@sd/" put/rm; the server thread only) */
 
