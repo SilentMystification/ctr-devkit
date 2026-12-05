@@ -123,10 +123,39 @@ void du_end_process(bool relaunch) {
 /* The controller's last state for DEVUPDATE_EXIT_REBOOT: NS_RebootToTitle(SD, own title). The caller has made the GPU
  * idle or reset and released it. Returns the result (the console is gone about 40 s after success). */
 int32_t devupdate_reboot_own_title(uint64_t title_id) {
+    /* The mark ("@<seconds>\n") tells the next process it was started by an NS reboot (no HOME Menu): see
+     * devupdate_launched_by_ns_reboot. Raw FS calls, like the args file. */
+    const char* mpath = du_nsboot_mark_path();
+    if (strncmp(mpath, "sdmc:", 5) == 0) {
+        mpath += 5;
+    }
+    FS_Archive ar;
+    bool mark = false;
+    if (R_SUCCEEDED(FSUSER_OpenArchive(&ar, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, "")))) {
+        Handle fh;
+        if (R_SUCCEEDED(FSUSER_OpenFile(&fh, ar, fsMakePath(PATH_ASCII, mpath), FS_OPEN_WRITE | FS_OPEN_CREATE, 0))) {
+            char buf[40];
+            int n = snprintf(buf, sizeof(buf), "@%lld\n", (long long)time(NULL));
+            u32 written = 0;
+            mark = R_SUCCEEDED(FSFILE_SetSize(fh, (u64)n)) &&
+                   R_SUCCEEDED(FSFILE_Write(fh, &written, 0, buf, (u32)n, FS_WRITE_FLUSH));
+            FSFILE_Close(fh);
+        }
+        if (!mark) {
+            FSUSER_DeleteFile(ar, fsMakePath(PATH_ASCII, mpath));
+        }
+        FSUSER_CloseArchive(ar);
+    }
     Result r = nsInit();
     if (R_SUCCEEDED(r)) {
         r = NS_RebootToTitle(MEDIATYPE_SD, title_id, 0);
         nsExit();
+    }
+    if (R_FAILED(r) && mark) {
+        if (R_SUCCEEDED(FSUSER_OpenArchive(&ar, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, "")))) {
+            FSUSER_DeleteFile(ar, fsMakePath(PATH_ASCII, mpath));
+            FSUSER_CloseArchive(ar);
+        }
     }
     return r;
 }

@@ -61,6 +61,8 @@
  * no arguments. On a console neither file exists. */
 #define EMU_MARKER "sdmc:/3ds/ctrdk-emulate-relaunch"
 #define EMU_ARGS "sdmc:/3ds/ctrdk-launch-args.txt"
+#define NSBOOT_MARK "sdmc:/3ds/ctrdk-nsboot.txt" /* written by devupdate_reboot_own_title just before NS_RebootToTitle */
+#define NSBOOT_WINDOW_S 300 /* reboot + boot takes about 60 s; a mark older than this is a failed reboot */
 
 #define ARG_PREFIX "ctrdk:"
 #define ARG_PREFIX_LEN 6
@@ -262,6 +264,9 @@ bool du_next_self(void) { return s_jump_self; }
 uint64_t du_next_tid(void) { return s_jump_tid; }
 void du_relaunch_clear(void) { s_relaunch_req = false; }
 const char* du_emu_args_path(void) { return EMU_ARGS; }
+const char* du_nsboot_mark_path(void) { return NSBOOT_MARK; }
+
+uint64_t devupdate_next_title(void) { return s_jump_self ? s_title_id : s_jump_tid; }
 
 uint64_t devupdate_title_id(void) { return s_title_id; }
 static volatile bool s_exiting;
@@ -303,6 +308,11 @@ static Result s_recv_rc;
 static bool s_recv_got, s_recv_prefix;
 static u8 s_recv_head[16];
 static u64 s_recv_sender;
+static bool s_ns_boot;
+bool devupdate_launched_by_ns_reboot(void) {
+    devupdate_launch_args();
+    return s_ns_boot;
+}
 static int s_file_state = -1; /* -1 not looked, 0 absent, 1 stale, 2 read with prefix, 3 read without prefix */
 static long s_file_age;
 void devupdate_launch_args_file(int* state, long* age) { *state = s_file_state; *age = s_file_age; }
@@ -322,6 +332,21 @@ const char* devupdate_launch_args(void) {
         return args;
     }
     read = true;
+    /* NS_RebootToTitle starts this process with no HOME Menu in the system: an application jump (aptExit chainload)
+     * from it has no HOME Menu to run it and hangs the console. The mark says our own reboot started this process. */
+    {
+        FILE* mf = fopen(NSBOOT_MARK, "r");
+        if (mf != NULL) {
+            char mb[48];
+            size_t mg = fread(mb, 1, sizeof(mb) - 1, mf);
+            fclose(mf);
+            remove(NSBOOT_MARK);
+            mb[mg] = '\0';
+            long long mt = mb[0] == '@' ? strtoll(mb + 1, NULL, 10) : 0;
+            long age = (long)(time(NULL) - mt);
+            s_ns_boot = mt != 0 && age >= -5 && age <= NSBOOT_WINDOW_S;
+        }
+    }
     static u8 buf[DELIVER_BYTES];
     u8 hmac[0x20];
     u64 sender = 0;
@@ -356,7 +381,7 @@ const char* devupdate_launch_args(void) {
             if (buf[0] == '@') {
                 long long t = strtoll(a + 1, NULL, 10);
                 s_file_age = (long)(time(NULL) - t);
-                ok = s_file_age >= -5 && s_file_age <= 120;
+                ok = s_file_age >= -5 && s_file_age <= (s_ns_boot ? NSBOOT_WINDOW_S : 120);
                 const char* nl = strchr(a, '\n');
                 a = nl != NULL ? nl + 1 : a + got;
                 if (!ok) {

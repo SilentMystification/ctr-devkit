@@ -259,6 +259,12 @@ int32_t devupdate_start(const DevUpdateConfig* cfg);
  * of the reboot ladder, APT_HardwareResetAsync. Only the app's exit controller calls them. */
 int32_t devupdate_reboot_own_title(uint64_t title_id);
 int32_t devupdate_hardware_reset(void);
+/* True when this process was started by our own devupdate_reboot_own_title (NS_RebootToTitle): the system then has no
+ * HOME Menu, so an application jump (aptExit chainload) from this process hangs the console. A relaunch from such a
+ * process must use devupdate_reboot_own_title(devupdate_next_title()) instead (the args reach the next process through
+ * the args file). devupdate_next_title: the title the pending relaunch starts (own title for "self"). */
+bool devupdate_launched_by_ns_reboot(void);
+uint64_t devupdate_next_title(void);
 /* The own title ID the reboot command targets (0 before devupdate_start). */
 uint64_t devupdate_title_id(void);
 /* The app's exit controller started: the server takes no new request (a running one finishes) and never ends the

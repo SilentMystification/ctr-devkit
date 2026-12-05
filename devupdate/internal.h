@@ -34,6 +34,7 @@ bool du_next_self(void);
 uint64_t du_next_tid(void);
 void du_relaunch_clear(void);
 const char* du_emu_args_path(void);
+const char* du_nsboot_mark_path(void);
 /* exitprims.c: the library's fallbacks for an app without an exit controller. */
 void du_end_process(bool relaunch) __attribute__((noreturn));
 void du_reboot_fallback(int fd, uint64_t title_id);
