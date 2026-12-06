@@ -905,6 +905,7 @@ class LogFeed(LogTail):
     bytes already held: bytes behind the copy are skipped, a hole is filled by a range read. Any socket failure, or a
     game without the hello line, falls back to range reads only. live_port 0: range reads only (LogTail)."""
     RETRY_S = 10.0
+    SILENT_S = 20.0  # a connected socket that gave no byte for this long is dropped (see restart)
 
     def __init__(self, remote="@/latest.log", data=b"", live_port=0):
         super().__init__(remote, data)
@@ -912,6 +913,7 @@ class LogFeed(LogTail):
         self.rbuf = b""        # socket bytes not parsed yet (the hello line)
         self.pend, self.pend_off = b"", 0  # stream bytes from absolute offset pend_off, not in .data yet
         self.have_hello, self.next_try, self.live_ok = False, 0.0, live_port > 0
+        self.last_rx = time.monotonic()
 
     def close(self):
         if self.sock is not None:
@@ -925,6 +927,11 @@ class LogFeed(LogTail):
         """Drop the copy (a new run starts): the next poll fetches from 0. The socket stays."""
         self.data, self.pend, self.reset, self.total, self.skip = b"", b"", False, 0, 0
         self.pend_off = 0
+        # The socket must go too: its stream continues at the console's real offsets (the copy restarts at 0, so the
+        # boot lines would be missing), and after a restart of the game it can be a dead connection to the OLD process
+        # that never closes (the console is gone without a FIN): the poll then saw 0 bytes for the whole run.
+        self.close()
+        self.next_try = 0.0
 
     def _connect(self, args):
         if not self.live_ok or time.monotonic() < self.next_try:
@@ -934,6 +941,7 @@ class LogFeed(LogTail):
             self.sock = socket.create_connection((args.ip, self.live_port), timeout=1.5)
             self.sock.setblocking(False)
             self.rbuf, self.have_hello = b"", False
+            self.last_rx = time.monotonic()
         except OSError:
             self.sock = None
 
@@ -980,6 +988,9 @@ class LogFeed(LogTail):
         if not self.live_port:
             return super().poll(args, partial)
         new = b""
+        if self.sock is not None and time.monotonic() - self.last_rx > self.SILENT_S:
+            self.close()  # nothing for a long time: maybe a dead connection; reconnect and read the file by range
+            self.next_try = 0.0
         if self.sock is None:
             self._connect(args)
             if self.sock is None:
@@ -987,6 +998,7 @@ class LogFeed(LogTail):
             new = super().poll(args, partial)  # sync first: a reset (new run) and the bytes before the replay
         got, alive = self._recv()
         if got:
+            self.last_rx = time.monotonic()
             self.rbuf += got
         if not self.have_hello and self.rbuf:
             line, nl, rest = self.rbuf.partition(b"\n")
