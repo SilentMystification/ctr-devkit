@@ -1764,7 +1764,7 @@ def sv_files(args, act, rest):
 # ---- loop: the unattended runner (docs/CTR_DEVKIT_PLAN.md "Supervisor", PC side) ----
 
 LOOP_DEFAULTS = {"cia": "", "switches": "", "until": "", "frames": 0, "timeout_s": 300, "watch": 0,
-                 "collect": [], "push_timeout_s": 120, "start_timeout_s": 60, "reboot_wait_s": 90, "poll_s": 5,
+                 "collect": [], "keep_watch": False, "push_timeout_s": 120, "start_timeout_s": 60, "reboot_wait_s": 90, "poll_s": 5,
                  "log_poll_s": 10, "fallback_settle_s": 15}
 
 
@@ -1900,8 +1900,12 @@ def loop_collect(args, e, outdir, log):
         if remote == "crashlog.txt" and not crashed:
             continue  # the file stays on the card: only a run that logged a crash wants it
         for a in srcs:
+            # "@ctrdk/x" (the supervisor's folder) is "@sv/x" for the supervisor and "@ctrdk/x" for the game's server
+            rem = remote if remote.startswith("@") else f"@/{remote}"
+            if rem.startswith("@ctrdk/") and a is srcs[0]:
+                rem = "@sv/" + rem[7:]
             try:
-                data = files_get(a, f"@/{remote}")
+                data = files_get(a, rem)
                 crashed = crashed or (remote == "latest.log" and b"[CRASH]" in data)
             except (RuntimeError, OSError):
                 continue
@@ -2036,7 +2040,7 @@ def cmd_loop(args):
                     t1 = time.monotonic()
                     result, detail = loop_run(args, e, log)  # step 4
                     t_run = time.monotonic() - t1
-            if e["watch"]:
+            if e["watch"] and not e.get("keep_watch"):  # keep_watch: the watchdog is the test, it stays armed
                 sv_try(args, "sv_watch", "0")
             files =loop_collect(args, e, rundir / f"{i:02d}_{e['name']}", log)  # step 5
             row = [str(i), e["name"], result, detail.replace("\t", " "), how, f"{t_start:.1f}", f"{t_run:.1f}",
