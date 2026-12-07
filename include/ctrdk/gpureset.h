@@ -5,12 +5,12 @@
  * process: the next process's first frame hangs the same way. This module does the parts that do not depend on
  * the app:
  *   - gpureset_core: unstick libctru's GX queue and reset the GPU core (GSPGPU_ResetGpuCore). The caller
- *     then rebuilds its citro3d state (C3D_Fini, C3D_Init, render targets: see port3ds/plat/gpu.c);
+ *     then rebuilds its citro3d state (C3D_Fini, C3D_Init, render targets);
  *   - gpureset_startup: before C3D_Init, send a tiny command list and wait for its interrupt with a time
  *     limit; on a timeout reset the core and try again. Run it after gfxInitDefault in every start;
  *   - GpuResetLimiter: "N resets within W ms" so an app can give up into its crash path.
  *
- * The reset sequence was only proven in Azahar (libs/ctr-devkit/gpuprobe); the console may need more.
+ * The reset sequence was only proven in Azahar (gpuprobe/); the console may need more.
  *
  * SPDX-License-Identifier: MIT
  * Copyright (c) the ctr-devkit authors

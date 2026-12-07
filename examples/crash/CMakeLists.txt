@@ -2,7 +2,7 @@
 # Copyright (c) the ctr-devkit authors
 #
 # The crash example. Builds standalone:
-#     cmake -S libs/ctr-devkit/examples/crash -B build/crash-example -G Ninja \
+#     cmake -S examples/crash -B build/crash-example -G Ninja \
 #         -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/cmake/3DS.cmake && cmake --build build/crash-example
 # Gives ctrdk-crash.3dsx (and ctrdk-crash.cia with makerom and bannertool).
 
@@ -18,7 +18,7 @@ target_compile_options(ctrdk_example_crash PRIVATE -O2 -g -Wall -Wextra -Werror)
 target_link_libraries(ctrdk_example_crash PRIVATE ctrdk_crash ctru m)
 ctrdk_wrap_svcbreak(ctrdk_example_crash)
 
-# Title 000400000FD88800 (homebrew range; the TTYD port uses 0xFD886 and its probe 0xFD887).
+# Title 000400000FD88800 (homebrew range; pick an ID no other title on your console uses).
 ctrdk_add_app(ctrdk_example_crash
     OUTPUT_NAME ctrdk-crash
     TITLE "ctr-devkit crash"

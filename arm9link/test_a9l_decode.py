@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 # Copyright (c) the ctr-devkit authors
-"""Tests for a9l_decode.py with synthetic data: python3 -I -m pytest libs/ctr-devkit/arm9link  (or run this file)."""
+"""Tests for a9l_decode.py with synthetic data: python3 -I -m pytest arm9link  (or run this file)."""
 import struct
 import sys
 import tempfile

@@ -3,12 +3,11 @@
 #
 # The supervisor system module (development only) and its app build for emulators.
 # Builds standalone:
-#     cmake -S libs/ctr-devkit/supervisor -B build/ctrdk-supervisor -G Ninja \
+#     cmake -S supervisor -B build/ctrdk-supervisor -G Ninja \
 #         -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/cmake/3DS.cmake && cmake --build build/ctrdk-supervisor
-# (in this repository: tools/port3ds/build.sh libs/ctr-devkit/supervisor).
 # Gives ctrdk-supervisor.cxi and ctrdk-supervisor.cia (with makerom) and
 # ctrdk-supervisor-app.3dsx. The in-app client library, ctrdk_supervisor_client,
-# is defined by libs/ctr-devkit/CMakeLists.txt.
+# is defined by the kit's top CMakeLists.txt.
 
 cmake_minimum_required(VERSION 3.20)
 project(ctrdk_supervisor C)

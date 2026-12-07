@@ -3,7 +3,7 @@
 # Copyright (c) the ctr-devkit authors
 """Host test of the C client: builds arm9link.c with a libctru shim (hosttest/3ds.h), lets hosttest/host_main.c play the
 ARM9, then decodes the published ring with a9l_decode.py and compares every line with what printf gives.
-Run: python3 -I libs/ctr-devkit/arm9link/test_a9l_host.py   (skipped when gcc is missing)"""
+Run: python3 -I arm9link/test_a9l_host.py   (skipped when gcc is missing)"""
 import shutil
 import struct
 import subprocess

@@ -3,7 +3,7 @@
 # Copyright (c) the ctr-devkit authors
 """Host tests of the ctr-devkit debugger and boot-safety tools (no console):
 
-    python3 libs/ctr-devkit/devupdate/test_ctrdk_dbg.py [-v]
+    python3 devupdate/test_ctrdk_dbg.py [-v]
 
   - lumadump: a Luma3DS exception dump made here, parsed and annotated;
   - svcheck: the built supervisor module passes loader's checks, its LZSS (loader's algorithm,
@@ -26,7 +26,7 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[2]
+ROOT = HERE.parents[2] if HERE.parents[1].name == "libs" else HERE.parent
 SV = HERE.parent / "supervisor"
 sys.path.insert(0, str(HERE))
 import ctrdk_dbg  # noqa: E402
@@ -37,8 +37,9 @@ GCC = ctrdk_dbg.find_tool("arm-none-eabi-gcc")
 OBJCOPY = ctrdk_dbg.find_tool("arm-none-eabi-objcopy")
 GDB = ctrdk_dbg.find_tool("arm-none-eabi-gdb")
 HOSTCC = ctrdk_dbg.find_tool("gcc") or ctrdk_dbg.find_tool("cc")
-MODULE = ROOT / "build/3ds/supervisor/ctrdk-supervisor.cxi"
-MODULE_ELF = ROOT / "build/3ds/supervisor/ctrdk_supervisor.elf"
+SVDIR = next((d for d in (ROOT / "build/3ds/supervisor", ROOT / "build/supervisor") if d.is_dir()), ROOT / "build/supervisor")
+MODULE = SVDIR / "ctrdk-supervisor.cxi"
+MODULE_ELF = SVDIR / "ctrdk_supervisor.elf"
 
 _tmp = tempfile.TemporaryDirectory(prefix="ctrdk_dbg_test_")
 TMP = Path(_tmp.name)
@@ -101,7 +102,7 @@ class LumaDumpTest(unittest.TestCase):
             lumadump.parse(b"\0" * 64)
 
 
-@unittest.skipUnless(MODULE.exists(), "the supervisor module is not built (tools/port3ds/build.sh libs/ctr-devkit/supervisor)")
+@unittest.skipUnless(MODULE.exists(), "the supervisor module is not built (build the kit's supervisor/ project)")
 class SvCheckTest(unittest.TestCase):
     def test_module_loads(self):
         res = svcheck.check(MODULE.read_bytes(), 0x0004013000FD8A02)
@@ -168,7 +169,7 @@ class SnapTest(unittest.TestCase):
         d.mkdir(exist_ok=True)
         for n in ("745_457015be.elf", "747_a5373b9a.elf"):
             (d / n).write_bytes(b"x")
-        self.assertEqual(ctrdk_dbg.find_elf(d, "TTYD build #745 457015be").name, "745_457015be.elf")
+        self.assertEqual(ctrdk_dbg.find_elf(d, "myapp build #745 457015be").name, "745_457015be.elf")
         self.assertEqual(ctrdk_dbg.find_elf(d, "747").name, "747_a5373b9a.elf")
         self.assertIsNone(ctrdk_dbg.find_elf(d, "999_deadbeef"))
 

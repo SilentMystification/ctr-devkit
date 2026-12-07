@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for devupdate.py `files get PATH OFFSET [LENGTH]`, LogTail and follow_file (a fake dev server, no console).
 
-    python3 libs/ctr-devkit/devupdate/test_devupdate_range.py
+    python3 devupdate/test_devupdate_range.py
 """
 import argparse
 import importlib.util

@@ -143,9 +143,9 @@ typedef enum {
 } DevUpdateLineKind;
 
 typedef struct {
-    const char* title;   /* "TTYD 3DS updater" */
+    const char* title;   /* "My App updater" */
     const char* build;   /* the running build ("#745 457015be"), NULL = none */
-    const char* footer;  /* the last row ("dev server 192.168.8.221:5050"), NULL = none */
+    const char* footer;  /* the last row ("dev server 192.168.1.50:5050"), NULL = none */
 } DevUpdateFormatInfo;
 
 const DevUpdateProgress* devupdate_progress(void);

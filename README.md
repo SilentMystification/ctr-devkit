@@ -9,7 +9,7 @@ Developer tools for any libctru homebrew on the Nintendo 3DS. MIT licence (see `
 | `devupdate/devupdate.py` | The PC side (Python 3, standard library only): `push`, `ping`, `restart`, `report`, `launch`, `bootstrap`, `files`, `queue`, `azahar-session` |
 | `supervisor` | **Development only, optional.** A system module that stays reachable on TCP 5051 while the app is hung, crashed, ended or not running: it ends, installs, GPU-resets and launches the app, serves its logs, watches its heartbeat and reboots as a last resort. The in-app client installs, starts and removes it and sends the heartbeat (`include/ctrdk/supervisor.h`) |
 | `perf` | ARM11 performance counters (CCNT, two events per core, SCU counters) through `svcControlPerformanceCounter` or Luma's `svcBackdoor`, for per-frame logging (`include/ctrdk/perf.h`) |
-| `qtmbench` | New 3DS memory benchmark CIA (QTM vs FCRAM vs VRAM, CPU and GPU, coherency, contention); see `docs/PORT_3DS_QTM_BENCH.md` in this repository |
+| `qtmbench` | New 3DS memory benchmark CIA (QTM vs FCRAM vs VRAM, CPU and GPU, coherency, contention) |
 | `examples/crash`, `examples/devupdate` | Standalone example apps (3dsx and CIA). The devupdate example built as a 3dsx is the generic bootstrap `devupdate-boot.3dsx` |
 
 ## Building
@@ -17,11 +17,11 @@ Developer tools for any libctru homebrew on the Nintendo 3DS. MIT licence (see `
 You need only devkitPro (devkitARM, libctru, 3ds-tools). For CIAs you also need makerom and bannertool on `PATH`; without them you get the 3dsx only.
 
 ```sh
-cmake -S libs/ctr-devkit -B build/ctr-devkit -G Ninja -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/cmake/3DS.cmake
-cmake --build build/ctr-devkit
+cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/cmake/3DS.cmake
+cmake --build build
 ```
 
-In this repository, `tools/port3ds/build.sh libs/ctr-devkit` does the same in the pinned Docker image, with the outputs in `build/3ds/ctr-devkit/examples/*/`. Each example also builds on its own (`cmake -S libs/ctr-devkit/examples/crash ...`).
+The outputs are in `build/examples/*/`. Without a local devkitPro, run the same commands in the `devkitpro/devkitarm` Docker image with the repository mounted. Each example also builds on its own (`cmake -S examples/crash ...`). Modules that build their own CIA (`supervisor`, `qtmbench`, `core3test`) are separate CMake projects: `cmake -S supervisor -B build/supervisor -G Ninja -DCMAKE_TOOLCHAIN_FILE=...`.
 
 In your own CMake project:
 
@@ -33,7 +33,7 @@ include(path/to/ctr-devkit/cmake/CtrDevkitApp.cmake)
 ctrdk_add_app(app TITLE "My App" UNIQUE_ID 0xFD8xx PRODUCT_CODE CTR-N-XXXX)   # app.3dsx + app.cia
 ```
 
-Pick a homebrew-range unique ID (`0xF8000`-`0xFFFFF`) that no other title on the console uses. The examples use `0xFD888` (crash) and `0xFD889` (devupdate), qtmbench `0xFD88C`. The TTYD port uses `0xFD886` and its probe `0xFD887`.
+Pick a homebrew-range unique ID (`0xF8000`-`0xFFFFF`) that no other title on the console uses. The examples use `0xFD888` (crash) and `0xFD889` (devupdate), qtmbench `0xFD88C`. Your own app must not reuse these.
 
 ## crash
 
@@ -54,7 +54,7 @@ crash_thread_register("main", __stacksize__);
 for (;;) { crash_wd_progress(); /* one frame */ }
 ```
 
-- **Report format v1.** A report is a run of `[CRASH]` lines. The first one carries the version (`[CRASH] v1 data abort thread=main pc=... lr=... sp=... far=... fsr=... cpsr=...`, or `[CRASH] v1 fatal: <message> (thread=... pc=...)`). The next lines carry the registers, the phase, scene, frames, uptime and build, and the memory. Then comes the stack scan: `[CRASH] stack <words>`, the candidate return addresses. A hang adds a dump of every registered thread (SVC `0x3B`). The build string in the report selects the ELF; `tools/port3ds/crash_report.py <report> --elf <app.elf>` resolves the addresses with addr2line.
+- **Report format v1.** A report is a run of `[CRASH]` lines. The first one carries the version (`[CRASH] v1 data abort thread=main pc=... lr=... sp=... far=... fsr=... cpsr=...`, or `[CRASH] v1 fatal: <message> (thread=... pc=...)`). The next lines carry the registers, the phase, scene, frames, uptime and build, and the memory. Then comes the stack scan: `[CRASH] stack <words>`, the candidate return addresses. A hang adds a dump of every registered thread (SVC `0x3B`). The build string in the report selects the ELF; a PC tool can resolve the addresses with addr2line.
 - **Outputs.** Each line goes to `svcOutputDebugString`, to your `line_sink` and to `report_path`. The report file is appended with `open`/`write`, so no heap is used.
 - **Shutdown hooks.** `crash_add_shutdown_hook(stage, fn, user, order)`:
   - `CRASH_STAGE_SCREEN` runs before the crash screen: stop the app's own drawing (it must not wait for other threads or the GPU; do not call `C3D_Fini` or `gfxExit`, they wait for the GX queue);
@@ -115,7 +115,7 @@ devupdate.py bootstrap --cia build/app.cia --switches "..."   # first install, n
 
 Wire format of `files get`: the argument is `get PATH [OFFSET [LENGTH]]`. Without OFFSET the reply is `file SIZE CRC`, the bytes, `done` (as before). With OFFSET it is `file N CRC TOTAL`: N bytes from OFFSET (at most LENGTH; none at or past the end), the CRC of those N bytes and TOTAL, the file size now. The PC continues at OFFSET+N. If TOTAL is smaller than its offset, the file was recreated and the PC starts again at 0. On the read-only root (`@/`) the console does one seek and one read of the range; in the app's own folder it reads the whole file through the store and cuts the range (the store has no range read). A console without range support answers `error 20 bad path`, and `devupdate.py` then falls back to a whole get.
 
-Virtual files: an app may serve a path of the read-only root from memory (`DevUpdateConfig.virtual_read`; TTYD: its RAM log as `@/latest.log` while the log is not written to the card). The callback gets the path relative to `files_ro_dir`, the offset, a buffer and its size, and returns the byte count and sets `*total` (the stream's size now); `(size_t)-1` means "not served now, read the real file". It runs on the server thread and must not block. The reply format is the same as for a real file (`file N CRC TOTAL` for a range), so the PC side needs nothing new; bytes the app no longer holds are the app's to fill (TTYD answers them as one note line of the same length, `[log: N bytes lost]`, so the offsets the PC keeps stay valid). `report` sends its log tail through the same callback. On the PC, `LogFeed` (devupdate.py) follows a log from the app's live log socket when `--live-port` is given: the first line the app sends is `@@ livelog offset N` (the offset of the replay that follows), the stream is joined to the bytes already read, and range reads fill any hole; a failed socket falls back to range reads.
+Virtual files: an app may serve a path of the read-only root from memory (`DevUpdateConfig.virtual_read`; for example an app's RAM log as `@/latest.log` while the log is not written to the card). The callback gets the path relative to `files_ro_dir`, the offset, a buffer and its size, and returns the byte count and sets `*total` (the stream's size now); `(size_t)-1` means "not served now, read the real file". It runs on the server thread and must not block. The reply format is the same as for a real file (`file N CRC TOTAL` for a range), so the PC side needs nothing new; bytes the app no longer holds are the app's to fill (an app can answer them as one note line of the same length, `[log: N bytes lost]`, so the offsets the PC keeps stay valid). `report` sends its log tail through the same callback. On the PC, `LogFeed` (devupdate.py) follows a log from the app's live log socket when `--live-port` is given: the first line the app sends is `@@ livelog offset N` (the offset of the replay that follows), the stream is joined to the bytes already read, and range reads fill any hole; a failed socket falls back to range reads.
 
 Two more commands, for running a series of tests on the console with nobody there (no live scripting; everything is sent first). Both work in one folder the app chooses with `files_dir` (a path relative to its working directory, e.g. `queue` for `sdmc:/3ds/<app>/queue/`); the PC cannot reach anything outside it.
 
@@ -161,9 +161,9 @@ devupdate.py azahar-session stop --profile ~/azahar-dev                         
 
 Azahar cannot do the APT relaunch. `azahar-session start --supervise` emulates it for a test: it creates `sdmc:/3ds/ctrdk-emulate-relaunch`, and the library, which relaunches by writing the next launch's arguments to `sdmc:/3ds/ctrdk-launch-args.txt` when that marker exists (never on a console), leaves them there as it ends the process. A supervisor process sees the file, ends the instance if it is still around and starts Azahar on the same title again; the new process reads and deletes the file where `devupdate_launch_args()` would have had APT's deliver arguments. A restart, a push with relaunch and a queue's next entry then work in Azahar. What it cannot show is whether APT really keeps the arguments (hardware only).
 
-`azahar-session` takes one of the machine's Azahar slots (flock'd slot files, `AZAHAR_MAX`, default 3; in this repository the lock of `tools/port3ds/run_azahar.py`), and the Azahar process holds the slot for as long as it runs. `stop` ends only the processes of that session.
+`azahar-session` takes one of the machine's Azahar slots (flock'd slot files, `AZAHAR_MAX`, default 3; a project can hand the slots to its own `run_azahar.py` with `slot_hook_dir`, see "Project defaults"), and the Azahar process holds the slot for as long as it runs. `stop` ends only the processes of that session.
 
-What Azahar can and cannot show, as checked here (`tools/port3ds/devupdate_azahar.py`):
+What Azahar can and cannot show, as checked with this kit:
 - **Works in Azahar:**
   - the sockets and the protocol;
   - the CRC refusal (the install is cancelled);
@@ -201,7 +201,7 @@ prints it. Tests: `python3 -I arm9link/test_a9l_decode.py`.
 > **Development builds only, and optional.** Do not ship it, and do not call the client in a release. It needs Luma3DS: Luma's sm does not check service access, and its kernel extension gives the process list and title IDs. The design, the facts behind it (verified or not) and the test plan: `docs/CTR_DEVKIT_PLAN.md`, "Supervisor".
 
 ```sh
-tools/port3ds/build.sh libs/ctr-devkit/supervisor    # build/3ds/supervisor/: ctrdk-supervisor.cia, .cxi, ctrdk-supervisor-app.3dsx
+cmake -S supervisor -B build/supervisor -G Ninja -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/cmake/3DS.cmake && cmake --build build/supervisor   # ctrdk-supervisor.cia, .cxi, ctrdk-supervisor-app.3dsx
 devupdate.py --ip $N3DS_IP supervisor ping          # pong supervisor version=... kind=sysmodule uptime=... game=<tid> state=running ...
 devupdate.py --ip $N3DS_IP supervisor status        # status key=value lines (heartbeat, watch, last action)
 devupdate.py --ip $N3DS_IP supervisor push build/app.cia --switches "map=x"   # terminate, install, GPU reset, launch
@@ -219,11 +219,11 @@ devupdate.py --ip $N3DS_IP debug gdb --hang --build 747                  # batch
 devupdate.py --ip $N3DS_IP debug gdb --launch --crash --switches "map=x"  # boot crash: run to the fault
 devupdate.py --ip $N3DS_IP debug gdb --break 'func if x > 3' --hits 5 --read sym:8
 devupdate.py --ip $N3DS_IP debug gdb --interactive    # or: arm-none-eabi-gdb -ex 'target remote | devupdate.py ... debug pipe'
-python3 libs/ctr-devkit/devupdate/test_ctrdk_dbg.py   # host tests (stub, gdb, svcheck, dumps)
+python3 devupdate/test_ctrdk_dbg.py   # host tests (stub, gdb, svcheck, dumps)
 ```
 
 - **What it is.** The title is `0004013000FD8A02`. PM starts it on demand, and then it runs outside the app until the console reboots. Nothing starts it at boot unless the owner turns on autostart (below).
-- **Where it loads from (boot safety, 2026-11-30).** Default: the SD file `sdmc:/luma/sysmodules/0004013000FD8A02.cxi`, which Luma3DS's loader uses when its option "Enable loading external FIRMs and modules" is on. The NAND title (AM install) is used only when `sdmc:/3ds/ctrdk/sv_nand` exists: on the owner's New 3DS loader failed to read its code from NAND and the whole console stopped. Any loader failure stops the console, so the client never starts the module blind: a kill switch file (`sdmc:/3ds/ctrdk/nosupervisor`, TTYD also `sdmc:/3ds/ttyd/nosupervisor`), a marker for a start that never returned (`sv_launch.pending`: the next starts are blocked), and a preflight that checks the file the way loader will (`sv_launch.failed` says why). `svcheck.py` runs the same checks on the PC, and `supervisor push`/`self-update` of the module refuse a file that fails them. Each fault in it ends it quietly (an exception handler on each thread, `svcBreak` wrapped), never with an exception screen. It uses no APT session and no HID; GSP only for the GPU-reset attempt between ending and launching the app. It is a Base-region module like Luma3DS's own sysmodules, with a fixed 0x31000-byte heap; its soc:U context (0x60000) is allocated from the SYSTEM region as Rosalina does. Each start-up step is written (flushed) to `sdmc:/3ds/ctrdk/sv_stage.txt` and answered by `ctrdk:sv` command 3 / `ctrdk_supervisor_stage()`, so a silent stop is readable.
+- **Where it loads from (boot safety, 2026-11-30).** Default: the SD file `sdmc:/luma/sysmodules/0004013000FD8A02.cxi`, which Luma3DS's loader uses when its option "Enable loading external FIRMs and modules" is on. The NAND title (AM install) is used only when `sdmc:/3ds/ctrdk/sv_nand` exists: on the owner's New 3DS loader failed to read its code from NAND and the whole console stopped. Any loader failure stops the console, so the client never starts the module blind: a kill switch file (`sdmc:/3ds/ctrdk/nosupervisor`; an app can add its own), a marker for a start that never returned (`sv_launch.pending`: the next starts are blocked), and a preflight that checks the file the way loader will (`sv_launch.failed` says why). `svcheck.py` runs the same checks on the PC, and `supervisor push`/`self-update` of the module refuse a file that fails them. Each fault in it ends it quietly (an exception handler on each thread, `svcBreak` wrapped), never with an exception screen. It uses no APT session and no HID; GSP only for the GPU-reset attempt between ending and launching the app. It is a Base-region module like Luma3DS's own sysmodules, with a fixed 0x31000-byte heap; its soc:U context (0x60000) is allocated from the SYSTEM region as Rosalina does. Each start-up step is written (flushed) to `sdmc:/3ds/ctrdk/sv_stage.txt` and answered by `ctrdk:sv` command 3 / `ctrdk_supervisor_stage()`, so a silent stop is readable.
 - **Protocol.** It uses devupdate's `CDU1` header and reply lines on port 5051. `ping` (1), `push` (2) and `files` (6, read-only) have devupdate's numbers and wire format; the supervisor's own commands are `0x100` and up (status, terminate, launch, watch, reboot, exit). Configuration is in `sdmc:/3ds/ctrdk/supervisor.cfg`; every key (watchdog, GPU reset level, NS or PM launch, NDM hold, log) is listed in `include/ctrdk/supervisor.h`. Its log is `sdmc:/3ds/ctrdk/supervisor.log`. The watchdog runs on its own thread (`wd.c`, core 3 when the kernel allows), needs no network, never ends a game that still runs, and reboots through a ladder with a persistent limit instead of giving up; breadcrumbs in `sv_state.txt` and `sv_crumbs.log` (`docs/SUPERVISOR_PM_PANIC.md` section 6).
 - **Launch arguments.** A module cannot give APT deliver arguments, so a launch writes `ctrdk:<switches> ctrdk_from=supervisor` to `sdmc:/3ds/ctrdk-launch-args.txt`; `devupdate_launch_args()` reads (and deletes) it when APT gave none.
 - **Watchdog.** Off until `watch N` (or `watch=N` in the config). No change of the heartbeat's frame value for N s (4 N while `loading`; never while `paused` or `recovery`) -> terminate, GPU reset, relaunch with the last switches; at most 2 per push, then it disarms itself.
@@ -237,8 +237,18 @@ python3 libs/ctr-devkit/devupdate/test_ctrdk_dbg.py   # host tests (stub, gdb, s
 - **Debugger** (`supervisor/dbg.c`, `gdbstub.c`; PC: `devupdate/ctrdk_dbg.py`). The module debugs the game itself with the kernel's debug SVCs; Rosalina's debugger and its menu are not needed. `snap` (0x108) attaches, writes every thread's registers and stack top (also to `sdmc:/3ds/ctrdk/snap/`), and detaches; the watchdog takes one before a relaunch of a process that still runs, and the app's hang report asks for one (`ctrdk_supervisor_snapshot`, `CrashConfig.remote_threads`), because `svcGetThreadContext` is a stub in the kernel. `gdb` (0x109) turns the socket into the GDB remote protocol, attached to the running game or to the game launched stopped at its entry. Off with `debug=0` in the config. Design and facts: `docs/CTR_DEVKIT_PLAN.md`, "Debugger".
 - **Azahar** cannot start a custom system module. `ctrdk-supervisor-app.3dsx` runs the same server as an ordinary app, for protocol tests: `devupdate.py azahar-session start --boot .../ctrdk-supervisor-app.3dsx --wait 0`, with `port=` in the profile's `sdmc/3ds/ctrdk/supervisor.cfg`. It sends itself heartbeats through the real client (`app_hb_stop=N` freezes them after N s, for the watchdog) and defaults to `gpureset=0` (Azahar has no `ResetGpuCore`, and its `AcquireRight` from the holder ends the emulator). This is not the same as `azahar-session --supervise`, which is the PC-side relaunch stand-in for Azahar.
 
-## TTYD integration notes
+## Project defaults (`ctrdk-devupdate.json`)
 
-In this repository, `port3ds/plat/crash.c` and `port3ds/plat/devupdate.c` are the TTYD glue. The switch `devupdate` starts the server. A crash then goes to recovery mode instead of waiting for START.
+`devupdate.py` has no app-specific defaults. An app keeps its own folder names in a JSON file `ctrdk-devupdate.json` in the directory above the kit (the superproject root when the kit is a git submodule at `libs/ctr-devkit`), or names a file with `$CTRDK_CONFIG`. Every key is optional; a command-line flag beats the environment, the environment beats the file, the file beats the built-in default.
 
-**Saves are never touched by an update:** before a relaunch, TTYD only waits for a card write in progress to finish. It never deletes, truncates, reformats or recreates save files, and the CIA install leaves `sdmc:/3ds/ttyd/` untouched (`card/` and everything else).
+| Key | Env | Default | Meaning |
+|---|---|---|---|
+| `ftp_game_dir` | `CTRDK_FTP_GAME_DIR` | `/3ds/devupdate` | the app's folder on the card (`@/` over FTP; `--ftp-game-dir`) |
+| `ftp_dir` | `CTRDK_FTP_DIR` | `<ftp_game_dir>/queue` | the queue folder (`--ftp-dir`) |
+| `switch_file` | `CTRDK_SWITCH_FILE` | `3ds/devupdate/switches.txt` | the app's switch file on the SD card (azahar-session writes `devupdateport=` into it) |
+| `slot_name` | `CTRDK_SLOT_NAME` | `ctrdk-azahar` | name of the folder of the Azahar slot lock files |
+| `slot_hook_dir` | `CTRDK_SLOT_HOOK_DIR` | none | a directory (relative to the file) with a `run_azahar.py` that has `acquire_slot(kind=, wait_s=)`, `_slot_index`, `_slot_fd`; it then owns the slots |
+
+## Design notes
+
+Comments in the source refer to design documents (`docs/CTR_DEVKIT_PLAN.md`, `docs/ARM9_COPROCESSOR_DESIGN.md`, `docs/CORE3_TESTS.md`, `docs/PORT_3DS_EXIT_ROOTCAUSE.md`) that are not part of this repository yet.

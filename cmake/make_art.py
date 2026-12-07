@@ -3,7 +3,7 @@
 # Copyright (c) the ctr-devkit authors
 """Regenerate the example apps' placeholder art in cmake/art/.
 
-    python3 libs/ctr-devkit/cmake/make_art.py
+    python3 cmake/make_art.py
 
 Writes icon.png (48x48), banner.png (256x128) and banner.wav (a short
 two-note chime). Plain shapes only. The outputs are checked in, so building

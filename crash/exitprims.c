@@ -1,4 +1,4 @@
-/* ctr-devkit crash: the library's process-ending primitives, in one file (tools/port3ds/lint_sanity.py rule "exitprim"
+/* ctr-devkit crash: the library's process-ending primitives, in one file (a lint rule "exitprim" in the app's project
  * allows them here and in the app's exit controller only). An app with an exit controller (CrashConfig.on_exit_request)
  * never reaches this: the controller ends the process after the GPU is idle or reset and released.
  *

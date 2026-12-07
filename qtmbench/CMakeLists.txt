@@ -4,9 +4,8 @@
 # qtmbench: New 3DS memory benchmark (QTM extra RAM vs FCRAM heap/linear vs
 # VRAM; CPU and GPU), with devupdate built in. Builds with the rest of
 # ctr-devkit, or standalone:
-#     cmake -S libs/ctr-devkit/qtmbench -B build/qtmbench -G Ninja \
+#     cmake -S qtmbench -B build/qtmbench -G Ninja \
 #         -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/cmake/3DS.cmake && cmake --build build/qtmbench
-# (in this repository: tools/port3ds/build.sh libs/ctr-devkit/qtmbench)
 # Gives qtmbench.3dsx and qtmbench.cia (title 000400000FD88C00).
 
 cmake_minimum_required(VERSION 3.20)
@@ -32,8 +31,8 @@ target_link_libraries(qtmbench PRIVATE qtmbench_shader_bin ctrdk_devupdate ctrdk
 ctrdk_wrap_svcbreak(qtmbench)
 ctrdk_build_stamp(qtmbench)
 
-# 0xFD886 is the TTYD port (0xFD88A/0xFD88B its JP/PAL builds), 0xFD887 its
-# probe, 0xFD888/0xFD889 the crash and devupdate examples.
+# 0xFD888/0xFD889 are the crash and devupdate examples; pick an ID no other
+# title on your console uses.
 ctrdk_add_app(qtmbench
     TITLE "ctr-devkit qtmbench"
     DESCRIPTION "New 3DS memory benchmark (QTM, FCRAM, VRAM)"

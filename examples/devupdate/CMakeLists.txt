@@ -2,7 +2,7 @@
 # Copyright (c) the ctr-devkit authors
 #
 # The devupdate example, and the generic bootstrap. Builds standalone:
-#     cmake -S libs/ctr-devkit/examples/devupdate -B build/devupdate-example -G Ninja \
+#     cmake -S examples/devupdate -B build/devupdate-example -G Ninja \
 #         -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/cmake/3DS.cmake && cmake --build build/devupdate-example
 # Gives devupdate-boot.3dsx (the bootstrap) and ctrdk-devupdate.cia (with
 # makerom and bannertool).
@@ -20,8 +20,8 @@ target_link_libraries(ctrdk_example_devupdate PRIVATE ctrdk_devupdate ctrdk_cras
 ctrdk_wrap_svcbreak(ctrdk_example_devupdate)
 ctrdk_build_stamp(ctrdk_example_devupdate)
 
-# Title 000400000FD88900 (homebrew range; the TTYD port uses 0xFD886, its probe 0xFD887,
-# the crash example 0xFD888).
+# Title 000400000FD88900 (homebrew range; the crash example uses 0xFD888;
+# pick an ID no other title on your console uses).
 ctrdk_add_app(ctrdk_example_devupdate
     OUTPUT_NAME ctrdk-devupdate
     TITLE "ctr-devkit devupdate"

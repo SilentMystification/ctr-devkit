@@ -8,8 +8,8 @@
 #
 # Builds <name>.3dsx (devkitPro's 3dsxtool and smdhtool) and, when makerom
 # and bannertool are on PATH, <name>.cia next to the ELF of executable
-# <target>. ICON and BANNER are the target's own pictures (make them with
-# tools/port3ds/make_tool_icons.py); without them the placeholder set in
+# <target>. ICON and BANNER are the target's own pictures (256x128 banner and
+# 48x48 icon PNGs); without them the placeholder set in
 # cmake/art/ is used. The CIA uses cmake/app.rsf unless RSF names another
 # (e.g. one with New 3DS settings). UNIQUE_ID must be a homebrew-range ID
 # (0xF8000-0xFFFFF) that no other installed title uses.

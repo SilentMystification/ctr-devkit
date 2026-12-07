@@ -53,9 +53,9 @@ results.txt and the collected files.
 --transport auto|dev|ftp (default auto, or $DEVUPDATE_TRANSPORT): push, files and log normally use the
 dev server (--port, 5050). With auto, when that port refuses or times out (10 s) and the console runs an
 FTP server (ftpd, port 5000, --ftp-port), the same commands go over FTP instead: push uploads the CIA to
-the files folder (--ftp-dir, default /3ds/ttyd/queue) and checks the size there; files put/get/ls/rm and log
-work in that folder, "@/" is --ftp-game-dir (/3ds/ttyd) and "@luma/" is /luma/dumps. An FTP push can NOT
-install: install the CIA on the console (FBI > SD > 3ds > ttyd > queue, or the game's own updater), no remote
+the files folder (--ftp-dir, default <game dir>/queue) and checks the size there; files put/get/ls/rm and log
+work in that folder, "@/" is --ftp-game-dir (default /3ds/devupdate) and "@luma/" is /luma/dumps. An FTP push
+can NOT install: install the CIA on the console (FBI > SD > the queue folder, or the app's own updater), no remote
 install exists. Exit status 3 means "uploaded and verified, not installed". Connection errors on FTP retry
 3 times, 20 s apart (the console's ARP entry needs time to warm up).
 
@@ -79,7 +79,7 @@ from pathlib import Path
 MAGIC = b"CDU1"
 VERSION = 1
 CMD = {"ping": 1, "push": 2, "restart": 3, "report": 4, "launch": 5, "files": 6, "queue": 7, "set": 8, "reboot": 9,
-       # 0x100 and up: the supervisor's own commands (libs/ctr-devkit/supervisor/, include/ctrdk/supervisor.h)
+       # 0x100 and up: the supervisor's own commands (supervisor/, include/ctrdk/supervisor.h)
        "sv_status": 0x101, "sv_terminate": 0x102, "sv_launch": 0x103, "sv_watch": 0x104, "sv_reboot": 0x105,
        "sv_exit": 0x106, "sv_title": 0x107, "sv_snap": 0x108, "sv_gdb": 0x109, "sv_autostart": 0x10A,
        "sv_selftest": 0x10B}
@@ -93,6 +93,39 @@ STAGE_RETRY_CODES = {5, 13, 14, 15, 17, 18}  # not 26: already installed needs n
 MAX_ARGS = 0x2F0
 THREEDSLINK = ["/opt/devkitpro/tools/bin/3dslink", "3dslink"]
 HERE = Path(__file__).resolve().parent
+# Where build/ output goes (loop runs, last devupdate result): $CTRDK_ROOT, else the directory that holds the
+# kit's libs/ folder when the kit sits in libs/ (a submodule), else the kit's own root.
+PROJECT_ROOT = Path(os.environ["CTRDK_ROOT"]) if os.environ.get("CTRDK_ROOT") else \
+    (HERE.parents[2] if HERE.parents[1].name == "libs" else HERE.parent)
+
+
+# ---- project defaults ----
+# An app that uses this kit keeps its own folder names and tools. Instead of passing them on every call, it puts a
+# JSON file `ctrdk-devupdate.json` next to the directory that holds the kit (the superproject root when the kit is
+# a git submodule), or names one with $CTRDK_CONFIG. Keys (all optional):
+#   ftp_game_dir   the app's folder on the card ("@/" over FTP)        env CTRDK_FTP_GAME_DIR   default /3ds/devupdate
+#   ftp_dir        the queue folder                                    env CTRDK_FTP_DIR        default <ftp_game_dir>/queue
+#   switch_file    the app's switch file, relative to the SD root      env CTRDK_SWITCH_FILE    default 3ds/devupdate/switches.txt
+#   slot_name      folder name of the Azahar slot files                env CTRDK_SLOT_NAME      default ctrdk-azahar
+#   slot_hook_dir  a directory with run_azahar.py (acquire_slot) that  env CTRDK_SLOT_HOOK_DIR  default none
+#                  owns the machine's Azahar slots instead
+# Order of precedence: command-line flag, environment, the file, the built-in default.
+def _project_config():
+    names = [os.environ["CTRDK_CONFIG"]] if os.environ.get("CTRDK_CONFIG") else \
+        [str(p / "ctrdk-devupdate.json") for p in HERE.parents[1:]]
+    for n in names:
+        try:
+            return json.loads(Path(n).read_text()), Path(n).parent
+        except (OSError, ValueError):
+            continue
+    return {}, None
+
+
+def project_default(key, env, default):
+    if os.environ.get(env):
+        return os.environ[env]
+    cfg, _ = _project_config()
+    return cfg.get(key) or default
 
 
 def cia_title_id(data):
@@ -401,7 +434,7 @@ def preflight_report(args):
     if last != "done" or not text:
         print(f"devupdate: the console is in recovery mode; no crash report ({last})")
         return
-    out = HERE.parents[2] / "build/devupdate-last"
+    out = PROJECT_ROOT / "build/devupdate-last"
     out.mkdir(parents=True, exist_ok=True)
     path = out / f"crash-{time.strftime('%Y%m%d-%H%M%S')}.txt"
     path.write_text(text)
@@ -559,7 +592,7 @@ def find_3dslink():
 def cmd_bootstrap(args):
     boot = Path(args.boot)
     if not boot.is_file():
-        raise SystemExit(f"devupdate: {boot} not found (build libs/ctr-devkit/examples/devupdate)")
+        raise SystemExit(f"devupdate: {boot} not found (build examples/devupdate of the kit)")
     pong = None if args.no_send else wait_ping(args, 1)
     if pong is None:
         if not args.no_send:
@@ -614,7 +647,7 @@ FTP_DATA_S = 120.0
 FTP_TRIES = 3
 FTP_RETRY_GAP_S = 20.0  # ARP warm-up on the console: the first packets often get no answer
 FTP_NOTE = ("devupdate: FTP can only copy files. The install is NOT done: start FBI on the console and install\n"
-            "devupdate:   SD > 3ds > ttyd > queue > {name} (no game or boot code installs a queued game CIA).")
+            "devupdate:   SD > the queue folder > {name} (no game or boot code installs a queued game CIA).")
 
 
 def dev_server_up(args, timeout=FTP_CONNECT_S):
@@ -1376,17 +1409,17 @@ def session_pids(sid):
     return pids
 
 
-SLOT_INDEX = None  # the Azahar slot the last acquire_slot took (TTYD's run_azahar.py scheme), else None
+SLOT_INDEX = None  # the Azahar slot the last acquire_slot took (slot hook scheme), else None
 
 
 def devupdate_port(index):
-    """A slot's devupdate port in the TTYD repository: 5050 + 10 + slot index (run_azahar.devupdate_port)."""
+    """A slot's devupdate port: 5050 + 10 + slot index (the same scheme as the slot hook's devupdate_port)."""
     return 5050 + 10 + index
 
 
 def set_debug_port(sdmc, port):
-    """Points the game's devupdateport switch (sdmc:/3ds/ttyd/debug3ds.txt, written by the caller) at port."""
-    path = sdmc / "3ds/ttyd/debug3ds.txt"
+    """Points the app's devupdateport switch (its switch file, see project_default: written by the caller) at port."""
+    path = sdmc / project_default("switch_file", "CTRDK_SWITCH_FILE", "3ds/devupdate/switches.txt")
     words = path.read_text().split() if path.is_file() else ["devupdate"]
     words = [w for w in words if not w.startswith("devupdateport=")] + [f"devupdateport={port}"]
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1394,11 +1427,14 @@ def set_debug_port(sdmc, port):
 
 
 def acquire_slot(wait_s):
-    """One of the machine-wide Azahar slots (flock'd files, AZAHAR_MAX, default 3). In the TTYD
-    repository this is tools/port3ds/run_azahar.py's acquire_slot; elsewhere the same scheme.
+    """One of the machine-wide Azahar slots (flock'd files, AZAHAR_MAX, default 3). If the project sets a
+    slot hook directory (project_default slot_hook_dir) with a run_azahar.py that has acquire_slot, the slot
+    comes from there; else from the built-in scheme below.
     Returns the locked fd: whoever holds it open holds the slot (the session's Azahar inherits it)."""
-    tools = HERE.parents[2] / "tools/port3ds"
-    if (tools / "run_azahar.py").is_file():
+    hook = project_default("slot_hook_dir", "CTRDK_SLOT_HOOK_DIR", "")
+    cfg_dir = _project_config()[1]
+    tools = Path(hook) if hook and Path(hook).is_absolute() else (cfg_dir / hook if hook and cfg_dir else None)
+    if tools is not None and (tools / "run_azahar.py").is_file():
         sys.path.insert(0, str(tools))
         try:
             import run_azahar
@@ -1414,7 +1450,8 @@ def acquire_slot(wait_s):
     import fcntl
     n = int(os.environ.get("AZAHAR_MAX", "3"))
     run = os.environ.get("XDG_RUNTIME_DIR")
-    d = Path(run) / "ttyd-azahar" if run and os.access(run, os.W_OK) else Path(f"/tmp/ttyd-azahar-{os.getuid()}")
+    name = project_default("slot_name", "CTRDK_SLOT_NAME", "ctrdk-azahar")
+    d = Path(run) / name if run and os.access(run, os.W_OK) else Path(f"/tmp/{name}-{os.getuid()}")
     d.mkdir(parents=True, exist_ok=True)
     end = time.monotonic() + wait_s
     while True:
@@ -1674,7 +1711,7 @@ def sv_ping(args, tries=3, timeout=10):
 
 
 def cmd_supervisor(args):
-    """The supervisor system module (libs/ctr-devkit/supervisor/). It answers on its own port (5051)
+    """The supervisor system module (supervisor/). It answers on its own port (5051)
     whatever the game does: hung, crashed, ended, not running."""
     act = args.action
     rest = args.rest or []
@@ -2002,7 +2039,7 @@ def cmd_loop(args):
             re.compile(e["until"])
         entries.append(e)
     run = args.run or time.strftime("%Y%m%d-%H%M%S")
-    root = Path(args.out) if args.out else HERE.parents[2] / "build/loop"
+    root = Path(args.out) if args.out else PROJECT_ROOT / "build/loop"
     rundir = root / run
     rundir.mkdir(parents=True, exist_ok=True)
     logpath = rundir / "loop.log"
@@ -2278,7 +2315,7 @@ def selftest_supervisor_policy(tmp):
         ("launch args without switches", ["largs |200"], "largs=27 ctrdk:ctrdk_from=supervisor"),
         ("launch args that do not fit", ["largs abcdef|20"], "largs=-1 "),
         ("rel ok", ["rel gpuhang/dump_1.bin"], "rel=1"),
-        ("rel ..", ["rel ../ttyd/latest.log"], "rel=0"),
+        ("rel ..", ["rel ../other/latest.log"], "rel=0"),
         ("rel absolute", ["rel /3ds/x"], "rel=0"),
         ("rel //", ["rel a//b"], "rel=0"),
         ("rel bad character", ["rel a b"], "rel=0"),
@@ -2626,8 +2663,12 @@ def main():
     ap.add_argument("--ftp-port", type=int, default=5000)
     ap.add_argument("--ftp-user", default="anonymous")
     ap.add_argument("--ftp-pass", default="")
-    ap.add_argument("--ftp-dir", default="/3ds/ttyd/queue", help="the files folder on the card (what the dev server's files uses)")
-    ap.add_argument("--ftp-game-dir", default="/3ds/ttyd", help="what the '@/' prefix means over FTP")
+    game_dir = project_default("ftp_game_dir", "CTRDK_FTP_GAME_DIR", "/3ds/devupdate")
+    ap.add_argument("--ftp-dir", default=project_default("ftp_dir", "CTRDK_FTP_DIR", ""),
+                    help="the files folder on the card (what the dev server's files uses); default <--ftp-game-dir>/queue "
+                         "or $CTRDK_FTP_DIR")
+    ap.add_argument("--ftp-game-dir", default=game_dir,
+                    help="what the '@/' prefix means over FTP (default /3ds/devupdate or $CTRDK_FTP_GAME_DIR)")
     ap.add_argument("--timeout", type=float, default=30.0, help="seconds without an answer before giving up")
     ap.add_argument("--live-port", type=int, default=int(os.environ.get("DEVUPDATE_LIVE_PORT", "0") or 0),
                     help="the app's live log TCP port (0 = none): loop follows the log from the socket, range reads fill gaps")
@@ -2686,7 +2727,9 @@ def main():
     p.add_argument("--shots-collect", help="add: the app path the screenshots are collected from (default shots)")
     p = sub.add_parser("bootstrap", help="3dslink the bootstrap, push the CIA, jump into it")
     p.add_argument("--cia", required=True)
-    p.add_argument("--boot", default=str(HERE.parents[2] / "build/3ds/ctr-devkit/examples/devupdate/devupdate-boot.3dsx"))
+    p.add_argument("--boot", default=str(next((c for c in (PROJECT_ROOT / "build/3ds/ctr-devkit/examples/devupdate/devupdate-boot.3dsx",
+                                                      PROJECT_ROOT / "build/examples/devupdate/devupdate-boot.3dsx") if c.is_file()),
+                                  PROJECT_ROOT / "build/examples/devupdate/devupdate-boot.3dsx")))
     p.add_argument("--switches", default="")
     p.add_argument("--boot-wait", type=float, default=30, help="seconds to wait for the bootstrap to answer")
     p.add_argument("--no-send", action="store_true", help="the bootstrap already runs")
@@ -2755,6 +2798,8 @@ def main():
     p.add_argument("--window", action="store_true", help="start: on this display instead of a headless Xvfb")
     p.add_argument("--slot-wait", type=float, default=900, help="start: wait this long for one of the 3 Azahar slots")
     args = ap.parse_args()
+    if not args.ftp_dir:
+        args.ftp_dir = args.ftp_game_dir.rstrip("/") + "/queue"
     args.port_given = args.port is not None
     if args.port is None:
         args.port = int(os.environ.get("DEVUPDATE_PORT", "5050"))

@@ -5,7 +5,7 @@
 #     add_subdirectory(path/to/ctr-devkit ctr-devkit)
 #     target_link_libraries(app PRIVATE ctrdk_crash ctrdk_devupdate ctrdk_perf ctrdk_gpureset)
 #     ctrdk_wrap_svcbreak(app)          # svcBreak becomes a crash report
-# Built on its own (cmake -S libs/ctr-devkit with devkitPro's 3DS toolchain)
+# Built on its own (cmake -S . with devkitPro's 3DS toolchain)
 # it also builds the example apps.
 
 cmake_minimum_required(VERSION 3.20)

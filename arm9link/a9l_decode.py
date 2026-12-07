@@ -7,7 +7,7 @@
     a9l_decode.py --elf game.elf --dump crash_dump_0000001.dmp   # a Luma ARM9 dump with an A9lDumpHdr inside
     devupdate.py luma-dumps --parse crash_dump_0000001.dmp --elf game.elf   # the same, through lumadump.py
 
-Layout: libs/ctr-devkit/include/ctrdk/arm9link_proto.h (version 1). A log record holds the address of its format
+Layout: include/ctrdk/arm9link_proto.h (version 1). A log record holds the address of its format
 string in the game ELF and up to six 32-bit arguments; the text is formatted here with C printf rules. The string is
 read from the ELF's loadable segments (pure Python, no pyelftools). A format with %s cannot be decoded (the game
 refuses to record one); it is shown as the format text with "<%s>" for the argument.

@@ -2,8 +2,8 @@
 # Copyright (c) the ctr-devkit authors
 #
 # core3test: standalone test CIA for ARM11 core 3 and the MPCore watchdog
-# (docs/CORE3_TESTS.md). Contains no game assets. Build:
-#     tools/port3ds/build.sh libs/ctr-devkit/core3test
+# (docs/CORE3_TESTS.md). Contains no game assets. Build it like the supervisor
+# (cmake -S core3test -B build/core3test with the 3DS toolchain file).
 # Gives core3test.3dsx and core3test.cia (title 000400000FD88D00).
 
 cmake_minimum_required(VERSION 3.20)

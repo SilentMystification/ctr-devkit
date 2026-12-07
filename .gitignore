@@ -1,0 +1,9 @@
+build/
+__pycache__/
+*.pyc
+*.elf
+*.3dsx
+*.cia
+*.cxi
+*.smdh
+.cache/

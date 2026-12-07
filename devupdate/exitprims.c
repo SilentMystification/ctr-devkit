@@ -1,5 +1,5 @@
 /* ctr-devkit devupdate: the library's process-ending and system-transition primitives, in one file
- * (tools/port3ds/lint_sanity.py rule "exitprim" allows them here and in the app's exit controller only).
+ * (a project lint rule "exitprim" may allow them here and in the app's exit controller only).
  * An app with an exit controller (DevUpdateConfig.on_exit_request, on_recovery_exit) calls the public ones from its
  * controller's last state (devupdate_prepare_relaunch, devupdate_reboot_own_title); the du_* fallbacks run only for
  * an app without one.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for devupdate.py push when the console already runs the pushed build (a fake dev server, no console).
 
-    python3 libs/ctr-devkit/devupdate/test_devupdate_dup.py
+    python3 devupdate/test_devupdate_dup.py
 """
 import argparse
 import importlib.util
@@ -66,7 +66,7 @@ class DupInstall(unittest.TestCase):
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.addCleanup(self.srv.shutdown)
         self.tmp = Path(tempfile.mkdtemp())
-        self.cia = self.tmp / "ttyd.cia"
+        self.cia = self.tmp / "app.cia"
         self.cia.write_bytes(fake_cia())
         self.cia.with_suffix(".version").write_text("#12 abc1234\n")
 
