@@ -179,6 +179,9 @@ typedef struct {
     int recovery_net_seconds;    /* recovery ends the process if the network is not up in time; 0 = 30, negative =
                                     wait for it forever (the crash screen's START still ends the process) */
     uint32_t soc_buffer_size;    /* 0 = 0x80000; reserved at start if the app has not set up sockets */
+    void* soc_buffer;            /* NULL = the kit allocates soc_buffer_size bytes with memalign. An app whose malloc heap is
+                                    linear memory must pass its own page-aligned block in the normal heap area (libctru socInit
+                                    fails with e0e01bf5 for a linear buffer); then soc_buffer_size is its size */
 
     /* A push or restart begins: pause the app at a safe point, quiet audio. */
     void (*on_begin)(void* user);

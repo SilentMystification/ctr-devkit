@@ -95,6 +95,7 @@ static volatile int s_quit, s_recovery, s_paused, s_sleeping, s_reopen;
 static int s_listen = -1;
 static u32* s_soc_buf;
 static bool s_own_soc;
+static bool s_soc_buf_given; /* the app's own socket buffer (DevUpdateConfig.soc_buffer): never freed here */
 static bool s_am_ok;
 static Result s_am_rc;
 static u64 s_title_id;
@@ -1320,12 +1321,15 @@ int32_t devupdate_start(const DevUpdateConfig* cfg) {
     s_am_ok = R_SUCCEEDED(s_am_rc);
     du_queue_init(devupdate_launch_args());
 
-    s_soc_buf = memalign(0x1000, s_cfg.soc_buffer_size);
+    s_soc_buf_given = s_cfg.soc_buffer != NULL;
+    s_soc_buf = s_soc_buf_given ? (u32*)s_cfg.soc_buffer : memalign(0x1000, s_cfg.soc_buffer_size);
     if (FindDevice("soc:") < 0) {
         Result rc = s_soc_buf != NULL ? socInit(s_soc_buf, s_cfg.soc_buffer_size) : -1;
         if (R_FAILED(rc)) {
             log_msg(0, "devupdate: socInit %08lx", (unsigned long)rc);
-            free(s_soc_buf);
+            if (!s_soc_buf_given) {
+                free(s_soc_buf);
+            }
             s_soc_buf = NULL;
             return rc;
         }
