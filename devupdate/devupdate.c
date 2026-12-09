@@ -996,8 +996,8 @@ static void do_set(int fd, char* args, bool recovery) {
  * NS_RebootToTitle(SD, own title ID); if that fails or the process is still alive after 15 s,
  * APT_HardwareResetAsync (the console comes back at the HOME Menu, not in the app). Returns only on failure. */
 static void do_reboot(int fd) {
-    if (!s_cfg.allow_reboot) {
-        send_line(fd, "error 31 reboot is not enabled in this build");
+    if (s_cfg.no_reboot) {
+        send_line(fd, "error 31 reboot is turned off by the app (no_reboot)");
         return;
     }
     if (s_title_id == 0) {
