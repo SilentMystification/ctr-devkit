@@ -42,6 +42,12 @@ bool du_relaunch_requested(void); /* the relaunch of this title is under way */
 
 void du_notify(int phase, uint32_t done, uint32_t total, const char* text); /* on_status */
 
+/* screen.c: the shared updater screen (DevUpdateConfig.screen). */
+void du_screen_claim(bool on);   /* on=1 at begin (not in recovery), on=0 at resume */
+bool du_screen_pause(void);      /* the app's pause; true = app thread parked */
+void du_screen_resume(void);     /* the app's resume, before the release */
+void du_screen_status(void);     /* redraw from the progress model (every status change) */
+
 /* view.c: the progress model (devupdate_progress). One request at a time is shown; finished steps stay. */
 DevUpdateProgress* du_view(void);
 void du_view_request(int req, bool recovery, const char* peer); /* a new request (DevUpdateRequest) */

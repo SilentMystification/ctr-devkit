@@ -15,9 +15,15 @@ include("${CMAKE_CURRENT_LIST_DIR}/cmake/CtrDevkitApp.cmake")
 
 set(CTRDK_FLAGS -O2 -g -Wall -Wextra -Wno-unused-parameter -ffunction-sections -fdata-sections)
 
-add_library(ctrdk_crash STATIC "${CMAKE_CURRENT_LIST_DIR}/crash/crash.c" "${CMAKE_CURRENT_LIST_DIR}/crash/exitprims.c" "${CMAKE_CURRENT_LIST_DIR}/crash/fbtext.c")
+# CPU text on a frame buffer (fbtext.h). One library for crash and devupdate, so a game that links both has one copy.
+add_library(ctrdk_fbtext STATIC "${CMAKE_CURRENT_LIST_DIR}/crash/fbtext.c")
+target_include_directories(ctrdk_fbtext PUBLIC "${CMAKE_CURRENT_LIST_DIR}/include")
+target_compile_options(ctrdk_fbtext PRIVATE ${CTRDK_FLAGS})
+
+add_library(ctrdk_crash STATIC "${CMAKE_CURRENT_LIST_DIR}/crash/crash.c" "${CMAKE_CURRENT_LIST_DIR}/crash/exitprims.c")
 target_include_directories(ctrdk_crash PUBLIC "${CMAKE_CURRENT_LIST_DIR}/include")
 target_compile_options(ctrdk_crash PRIVATE ${CTRDK_FLAGS})
+target_link_libraries(ctrdk_crash PUBLIC ctrdk_fbtext)
 
 add_library(ctrdk_devupdate STATIC
     "${CMAKE_CURRENT_LIST_DIR}/devupdate/devupdate.c"
@@ -25,9 +31,11 @@ add_library(ctrdk_devupdate STATIC
     "${CMAKE_CURRENT_LIST_DIR}/devupdate/files.c"
     "${CMAKE_CURRENT_LIST_DIR}/devupdate/proto.c"
     "${CMAKE_CURRENT_LIST_DIR}/devupdate/queue.c"
+    "${CMAKE_CURRENT_LIST_DIR}/devupdate/screen.c"
     "${CMAKE_CURRENT_LIST_DIR}/devupdate/view.c")
 target_include_directories(ctrdk_devupdate PUBLIC "${CMAKE_CURRENT_LIST_DIR}/include")
 target_compile_options(ctrdk_devupdate PRIVATE ${CTRDK_FLAGS})
+target_link_libraries(ctrdk_devupdate PUBLIC ctrdk_fbtext)
 
 # ARM11 PMU and SCU counters (svcControlPerformanceCounter), for per-frame logging.
 add_library(ctrdk_perf STATIC "${CMAKE_CURRENT_LIST_DIR}/perf/perf.c")

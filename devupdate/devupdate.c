@@ -424,6 +424,7 @@ static void status(DevUpdatePhase phase, u32 done, u32 total, const char* text) 
     if (s_cfg.on_status != NULL) {
         s_cfg.on_status(phase, done, total, text, s_cfg.user);
     }
+    du_screen_status();
 }
 
 void du_notify(int phase, uint32_t done, uint32_t total, const char* text) {
@@ -436,6 +437,14 @@ bool devupdate_busy(void) { return s_busy; }
 
 static void begin(bool recovery) {
     s_busy = true;
+    if (!recovery && s_cfg.screen != NULL) {
+        du_screen_claim(true); /* the updater screen owns the bottom screen from here */
+        if (s_cfg.screen->pause != NULL) {
+            devupdate_step_begin("pause game");
+            bool parked = du_screen_pause();
+            devupdate_step_end(true, parked ? "at frame boundary" : "still running");
+        }
+    }
     if (!recovery && s_cfg.on_begin != NULL) {
         s_cfg.on_begin(s_cfg.user); /* the app adds its own steps (pause, audio) from there */
     }
@@ -445,6 +454,10 @@ static void resume(bool recovery) {
     du_view_finish(); /* no-op after a failure: the failure stays on the screen */
     if (!recovery && s_cfg.on_resume != NULL) {
         s_cfg.on_resume(s_cfg.user);
+    }
+    if (!recovery) {
+        du_screen_resume();
+        du_screen_claim(false); /* released: the app repaints its bottom screen */
     }
     s_busy = false;
 }

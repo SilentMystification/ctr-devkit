@@ -164,6 +164,26 @@ char devupdate_spinner(uint32_t spin);
 void devupdate_step_begin(const char* name);
 void devupdate_step_end(bool ok, const char* note);
 
+/* The shared updater screen: ctr-devkit draws the progress (devupdate_format) on the bottom screen while a request
+ * holds the app (begin to resume), and in recovery mode once the PC sends a request. The app gives it only the
+ * game-specific parts. Every callback runs on the server or recovery thread. */
+typedef struct {
+    /* Before on_begin, while the bottom screen is claimed: park the app at its next safe point and grey its top
+     * screen. Bounded wait (the app picks the bound). Returns true when the app thread is parked (its GPU idle).
+     * NULL: no pause (the update goes on with the app running). */
+    bool (*pause)(void* user);
+    /* After on_resume, before the bottom screen is released: undo pause (unmute, let the app draw again). NULL = none. */
+    void (*resume)(void* user);
+    /* on=1: the bottom screen is the updater's; the app must not write it (log, HUD). on=0: released, the app
+     * repaints its own bottom content. Not called in recovery mode (the crash screen owns the bottom then). */
+    void (*claim_bottom)(bool on, void* user);
+    /* The last row's text (server address, uptime), written into out (n bytes, NUL-terminated). Must not block.
+     * NULL or an empty string = no footer. */
+    void (*footer)(char* out, size_t n, void* user);
+    const char* title; /* "My App updater"; NULL = "Updater" */
+    const char* build; /* the running build line, NULL = none */
+} DevUpdateScreen;
+
 typedef struct {
     uint16_t port;          /* 0 = 5050 */
     const char* token;       /* shared secret, up to 31 characters; NULL = none (LAN dev use only) */
@@ -252,6 +272,8 @@ typedef struct {
     /* Informational messages: level 0 error, 1 warning, 2 info. */
     void (*log)(int level, const char* text, void* user);
     void* user;
+    /* The shared updater screen (DevUpdateScreen). NULL = the app draws its own progress from on_status. */
+    const DevUpdateScreen* screen;
 } DevUpdateConfig;
 
 /* Starts the server thread and prepares recovery mode (its thread, the
