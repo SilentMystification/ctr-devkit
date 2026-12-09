@@ -67,6 +67,9 @@ void du_screen_status(void) {
     if (sc == NULL) {
         return;
     }
+    if (sc->visible != NULL && !sc->visible(du_cfg()->user)) {
+        return; /* the app does not want its bottom screen drawn now */
+    }
     int recovery = devupdate_in_recovery();
     const DevUpdateProgress* p = devupdate_progress();
     if (recovery) {

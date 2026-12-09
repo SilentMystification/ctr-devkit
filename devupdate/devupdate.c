@@ -439,6 +439,7 @@ static void begin(bool recovery) {
     s_busy = true;
     if (!recovery && s_cfg.screen != NULL) {
         du_screen_claim(true); /* the updater screen owns the bottom screen from here */
+        du_screen_status();    /* drawn during the pause wait too (the pause may take seconds) */
         if (s_cfg.screen->pause != NULL) {
             devupdate_step_begin("pause game");
             bool parked = du_screen_pause();

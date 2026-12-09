@@ -172,7 +172,9 @@ typedef struct {
      * screen. Bounded wait (the app picks the bound). Returns true when the app thread is parked (its GPU idle).
      * NULL: no pause (the update goes on with the app running). */
     bool (*pause)(void* user);
-    /* After on_resume, before the bottom screen is released: undo pause (unmute, let the app draw again). NULL = none. */
+    /* After on_resume, before the bottom screen is released: undo pause (unmute, let the app draw again). NULL = none.
+     * The error hold (a failed push keeps the updater screen up for a few seconds) is not in the library: the app
+     * holds in its own on_resume, which runs before this callback. */
     void (*resume)(void* user);
     /* on=1: the bottom screen is the updater's; the app must not write it (log, HUD). on=0: released, the app
      * repaints its own bottom content. Not called in recovery mode (the crash screen owns the bottom then). */
@@ -182,6 +184,8 @@ typedef struct {
     void (*footer)(char* out, size_t n, void* user);
     const char* title; /* "My App updater"; NULL = "Updater" */
     const char* build; /* the running build line, NULL = none */
+    /* true when the app's bottom screen may be drawn now (e.g. its console is up and not halted). NULL = always. */
+    bool (*visible)(void* user);
 } DevUpdateScreen;
 
 typedef struct {
