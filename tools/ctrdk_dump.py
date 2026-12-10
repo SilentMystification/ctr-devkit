@@ -1,32 +1,47 @@
 #!/usr/bin/env python3
-"""Host decoder for a ctr-devkit dump directory (include/ctrdk/dump.h).
+"""Host tool for a ctr-devkit dump directory (include/ctrdk/dump.h, dump/dump.c, dump/parts.c).
 
-Usage: ctrdk_dump.py <dir> [--elf <app.elf>]
+Usage:
+  ctrdk_dump.py report <dir> [--elf <app.elf>]      one report: CPU, GPU lists, cache view check, registers, system
+  ctrdk_dump.py <dir> [--elf <app.elf>]             the same report (the older form)
+  ctrdk_dump.py grab <ip> <part> [<part> ...] [--out DIR] [--max N] [--sd]
+                                                     run a targeted request through devlink.py (devupdate dump) and
+                                                     write a note (grab.txt) with the time, the result and the parts
 
-GPU part: decodes each list_<tag>.bin as a PICA command stream, checks every address register against regions.txt,
-checks the index and attribute buffers of the draw against their region sizes, and prints the GPU registers of
-hwregs.bin. CPU part (cpu.txt, code_pc.bin, code_lr.bin, stack.bin): prints the registers and, with --elf, symbolises
-pc, lr and the code-like stack words with arm-none-eabi-addr2line.
+The last line of a report is the summary: the first BAD line, or "no address or bound fault in the list".
 
-The last line is the summary: the first BAD line, or "no address or bound fault in the list".
+CPU part (cpu.txt, stack.bin, code_pc.bin, code_lr.bin, ptr_*.bin, memmap.txt, threads.txt): the registers, the pc and lr
+symbolised with arm-none-eabi-addr2line when --elf is given, the code-like stack words symbolised the same way.
 
-Command stream (PICA, as citro3d writes it): a parameter word, then a header word (bits 0-15 register id, bits 16-19 byte
-mask, bits 20-30 count of extra parameter words, bit 31 consecutive: the register id grows by one per parameter). The extra
-parameter words follow the header; an odd count has one pad word after them.
+GPU part (list_<tag>.bin, regions.txt, region_<name>.bin): a PICA command stream (little-endian word pairs: the parameter
+word, then the header word: bits 0-15 register id, bits 16-19 byte mask, bits 20-30 count of extra parameter words, bit 31
+consecutive, the register id grows by one per parameter). Each address register is checked against regions.txt; the
+index and attribute buffers of the draw are checked against their region sizes.
 
-GUESS (not verified on a console): the attribute stride is bits 16-27 of ATTRIBBUFFERn_CONFIG2; the index type is bit 31 of
-INDEXBUFFER_CONFIG (set = 8 bit). The address shifts (3 for the LOC and ADDR registers) follow citro3d.
+Cache part (cachecheck.txt): View A (the CPU view) against View B (the GSP DMA RAM view). A diff run is data the CPU wrote
+and did not flush. The flush line names the last GSPGPU_FlushDataCache call over the region.
+
+Hardware part (hwregs.bin, hwregs.txt): the GSPGPU_ReadHWRegs chunks of 0x80 bytes, in call order. The chunk order is the
+gpuregs part: 0x1EF00000 0x2000 (64 chunks), 0x1EB00000 0x100 (2), 0x1ED02000 0x100 (2). A failed chunk has a line in
+hwregs.txt with its address and result code (its bytes are zeros).
+
+Verified against the kit's dump/dump.c and dump/parts.c formats. GUESS (not verified on a console): the attribute stride is
+bits 16-27 of ATTRIBBUFFERn_CONFIG2; the index type is bit 31 of INDEXBUFFER_CONFIG (set = 8 bit). The address shifts (3 for
+the LOC and ADDR registers) follow citro3d. OPEN: the names of the GPU busy and command processor registers in hwregs
+(HW_NAMES is empty until a console read names them).
 """
+import datetime
 import os
 import re
 import struct
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ctrdk_pica_regs import REG_NAMES  # noqa: E402
 
-# registers whose value is a physical address >> 3
+# registers whose value is a physical address >> 3 (citro3d)
 ADDR_SHIFT3_NAMES = [
     "GPUREG_COLORBUFFER_LOC", "GPUREG_DEPTHBUFFER_LOC",
     "GPUREG_TEXUNIT0_ADDR1", "GPUREG_TEXUNIT0_ADDR2", "GPUREG_TEXUNIT0_ADDR3",
@@ -41,7 +56,14 @@ INDEX_CFG = NAME_TO_ID["GPUREG_INDEXBUFFER_CONFIG"]
 NUMVERT = NAME_TO_ID["GPUREG_NUMVERTICES"]
 ATTR_OFF_IDS = {0x203 + 3 * n: n for n in range(12)}  # ATTRIBBUFFERn_OFFSET (n = 0..11)
 ATTR_CFG2_IDS = {0x205 + 3 * n: n for n in range(12)}  # ATTRIBBUFFERn_CONFIG2
-HW_BASES = [(0x1EF00000, "PICA"), (0x1EB00000, "LCD")]
+
+# The gpuregs part order (dump/parts.c): each entry is (base, bytes); each hwregs chunk is 0x80 bytes.
+HW_ORDER = [(0x1EF00000, 0x2000, "PICA"), (0x1EB00000, 0x100, "LCD"), (0x1ED02000, 0x100, "DMA")]
+HW_CHUNK = 0x80
+# Known register names for hwregs, offset from the range base. Empty: no name is known from a console read yet (OPEN).
+HW_NAMES = {}
+
+PARTS_NAMES = ["cpu", "maps", "gpulist", "gpuregs", "gsp", "cache", "sys", "app"]
 
 
 def name_of(rid):
@@ -71,7 +93,7 @@ def decode_list(data):
 
 
 def load_regions(path):
-    """regions.txt: 'name virt phys size [bytes]' lines; '#' lines are notes."""
+    """regions.txt: 'name virt phys size [bytes]' lines (hex); '#' lines are notes."""
     regions = []
     if not os.path.exists(path):
         return regions
@@ -114,7 +136,7 @@ def check_list(tag, data, regions, dirname, out):
     numvert = None
     for _, rid, val in params:
         if rid == ATTR_LOC:
-            attr_base = (val << 3)
+            attr_base = val << 3
         elif rid == INDEX_CFG:
             index_cfg = val
         elif rid == NUMVERT:
@@ -183,21 +205,94 @@ def check_list(tag, data, regions, dirname, out):
     return first_bad
 
 
-def hw_lines(dirname, out):
+def gpu_part(dirname, out):
+    """Every list_<tag>.bin against regions.txt. Returns the first BAD line or None."""
+    regions = load_regions(os.path.join(dirname, "regions.txt"))
+    first_bad = None
+    lists = sorted(n for n in os.listdir(dirname) if n.startswith("list_") and n.endswith(".bin"))
+    if not lists:
+        out.append("gpu: no list_<tag>.bin in the dump")
+    for name in lists:
+        with open(os.path.join(dirname, name), "rb") as f:
+            data = f.read()
+        bad = check_list(name[5:-4], data, regions, dirname, out)
+        first_bad = first_bad or bad
+    queue = os.path.join(dirname, "queue.bin")
+    if os.path.exists(queue):
+        with open(queue, "rb") as f:
+            head = f.read(16)
+        if len(head) == 16:
+            num, cur, last, frame = struct.unpack("<4I", head)
+            out.append("gpu queue: numEntries %d curEntry %d lastEntry %d frame %d" % (num, cur, last, frame))
+    return first_bad
+
+
+def cache_part(dirname, out):
+    """cachecheck.txt: the diff runs of each region and the flush state. Returns the first BAD line or None."""
+    path = os.path.join(dirname, "cachecheck.txt")
+    if not os.path.exists(path):
+        out.append("cache: no cachecheck.txt")
+        return None
+    first_bad = None
+    region = None
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            line = raw.rstrip("\n")
+            if line.startswith("region "):
+                region = line.split()[1]
+                out.append("cache " + line)
+            elif line.startswith("flush "):
+                out.append("cache " + line)
+            elif line.startswith("diff "):
+                m = re.match(r"diff ([0-9a-f]+) (\d+)", line)
+                if m:
+                    out.append("cache %s diff offset %s length %s" % (region, m.group(1), m.group(2)))
+            elif line.startswith("cachecheck:"):
+                out.append("cache " + line)
+                if " diff runs " in line and not line.endswith("diff runs 0"):
+                    first_bad = first_bad or "cache %s: CPU wrote and did not flush (View A != View B)" % region
+                if "no RAM view" in line or "queue stuck" in line:
+                    out.append("cache: View B not read: %s" % line)
+    return first_bad
+
+
+def hw_part(dirname, out):
+    """hwregs.bin in the gpuregs order, failed chunks from hwregs.txt, the nonzero words by name when known."""
     path = os.path.join(dirname, "hwregs.bin")
     if not os.path.exists(path):
+        out.append("hw: no hwregs.bin")
         return
     with open(path, "rb") as f:
         blob = f.read()
-    off = 0
-    for base, name in ((0x1EF00000, "PICA"), (0x1EB00000, "LCD")):
-        span = 0x2000 if name == "PICA" else 0x100
-        for word_off in range(0, min(span, len(blob) - off), 4):
-            addr = base + word_off
-            val = struct.unpack_from("<I", blob, off + word_off)[0]
-            if val:
-                out.append("hw %s+%04x = %08x" % (name, word_off, val))
-        off += span
+    failed = {}
+    tpath = os.path.join(dirname, "hwregs.txt")
+    if os.path.exists(tpath):
+        with open(tpath, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                m = re.match(r"([0-9a-fA-F]+) failed ([0-9a-fA-F]+)", line.strip())
+                if m:
+                    failed[int(m.group(1), 16)] = int(m.group(2), 16)
+    chunk = 0
+    for base, span, name in HW_ORDER:
+        for off in range(0, span, HW_CHUNK):
+            addr = base + off
+            pos = chunk * HW_CHUNK
+            chunk += 1
+            if pos + HW_CHUNK > len(blob):
+                out.append("hw %s chunk %08x not in hwregs.bin" % (name, addr))
+                return
+            if addr in failed:
+                out.append("hw %s chunk %08x failed result %08x" % (name, addr, failed[addr]))
+                continue
+            for w in range(0, HW_CHUNK, 4):
+                val = struct.unpack_from("<I", blob, pos + w)[0]
+                if not val:
+                    continue
+                rel = off + w
+                label = HW_NAMES.get(addr + w - base, "")
+                out.append("hw %s+%04x = %08x%s" % (name, rel, val, "  " + label if label else ""))
+    if chunk * HW_CHUNK < len(blob):
+        out.append("hw: %d bytes past the known ranges (a parts order other than gpuregs)" % (len(blob) - chunk * HW_CHUNK))
 
 
 def symbolise(elf, addrs):
@@ -216,19 +311,23 @@ def symbolise(elf, addrs):
     return result
 
 
-def cpu_lines(dirname, elf, out):
+def cpu_part(dirname, elf, out):
+    """cpu.txt, the symbolised pc, lr and stack words, the pointer dumps, the thread list. Returns None (a CPU state is
+    not a fault by itself)."""
     path = os.path.join(dirname, "cpu.txt")
     if not os.path.exists(path):
-        return
-    with open(path, encoding="utf-8", errors="replace") as f:
-        text = f.read()
-    out.append("cpu: " + text.replace("\n", " | "))
-    pcm = re.search(r"pc ([0-9a-f]+) lr ([0-9a-f]+)", text)
-    if pcm:
-        pc, lr = int(pcm.group(1), 16), int(pcm.group(2), 16)
-        sym = symbolise(elf, [pc, lr])
-        for label, a in (("pc", pc), ("lr", lr)):
-            out.append("cpu %s %08x %s" % (label, a, sym.get(a, "")))
+        out.append("cpu: no cpu.txt (a live or a GPU-only dump)")
+    else:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        for line in text.splitlines():
+            out.append("cpu " + line)
+        pcm = re.search(r"pc ([0-9a-f]+) lr ([0-9a-f]+)", text)
+        if pcm:
+            pc, lr = int(pcm.group(1), 16), int(pcm.group(2), 16)
+            sym = symbolise(elf, [pc, lr])
+            for label, a in (("pc", pc), ("lr", lr)):
+                out.append("cpu %s %08x %s" % (label, a, sym.get(a, "" if elf else "(no --elf)")))
     stack = os.path.join(dirname, "stack.bin")
     if os.path.exists(stack) and elf:
         with open(stack, "rb") as f:
@@ -237,9 +336,110 @@ def cpu_lines(dirname, elf, out):
         cands = sorted({w for w in words if 0x00100000 <= w < 0x10000000})[:24]
         for a, s in symbolise(elf, cands).items():
             out.append("cpu stack %08x %s" % (a, s))
+    ptrs = sorted(n for n in os.listdir(dirname) if n.startswith("ptr_") and n.endswith(".bin"))
+    if ptrs:
+        out.append("cpu pointer dumps: " + " ".join(ptrs))
+    threads = os.path.join(dirname, "threads.txt")
+    if os.path.exists(threads):
+        with open(threads, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                out.append("cpu thread " + line.rstrip("\n"))
+    return None
+
+
+def plain_part(dirname, name, label, out):
+    path = os.path.join(dirname, name)
+    if not os.path.exists(path):
+        return
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            out.append("%s %s" % (label, line.rstrip("\n")))
+
+
+def report(dirname, elf=None):
+    """The one report. Returns (lines, rc): rc 1 when a BAD line is found."""
+    out = []
+    bads = []
+    cpu_part(dirname, elf, out)
+    plain_part(dirname, "parts.txt", "parts", out)
+    plain_part(dirname, "sys.txt", "sys", out)
+    bad = gpu_part(dirname, out)
+    if bad:
+        bads.append(bad)
+    bad = cache_part(dirname, out)
+    if bad:
+        bads.append(bad)
+    hw_part(dirname, out)
+    if not bads:
+        out.append("no address or bound fault in the list")
+        summary = "no address or bound fault in the list"
+    else:
+        summary = "BAD " + bads[0]
+    out.append(summary)
+    return out, (1 if bads else 0)
+
+
+def grab(argv):
+    """ctrdk_dump.py grab <ip> <part> ... : runs devlink.py with devupdate's dump command and writes grab.txt."""
+    if len(argv) < 2:
+        print("usage: ctrdk_dump.py grab <ip> <part> [<part> ...] [--out DIR] [--max N] [--sd]")
+        return 2
+    ip = argv[0]
+    out_dir = "grab_out"
+    extra = []
+    parts = []
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a == "--out":
+            out_dir = argv[i + 1]
+            i += 2
+            continue
+        if a == "--max":
+            extra += ["--max", argv[i + 1]]
+            i += 2
+            continue
+        if a == "--sd":
+            extra.append("--sd")
+            i += 1
+            continue
+        parts.append(a)
+        i += 1
+    if not parts:
+        print("grab: no part named")
+        return 2
+    os.makedirs(out_dir, exist_ok=True)
+    devlink = os.environ.get("CTRDK_DEVLINK") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "3ds", "tools", "devlink.py")
+    cmd = [sys.executable, devlink, ip, "dump"] + parts + ["--out", out_dir] + extra
+    t0 = time.time()
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        rc, text = res.returncode, res.stdout + res.stderr
+    except OSError as e:
+        rc, text = -1, "grab: cannot run devlink.py (%s)" % e
+    took = time.time() - t0
+    note = ["grab %s" % datetime.datetime.now().isoformat(timespec="seconds"), "ip %s" % ip, "parts %s" % " ".join(parts),
+            "rc %d" % rc, "time %.2f s" % took, "devlink.py %s" % devlink]
+    for name in sorted(os.listdir(out_dir)):
+        p = os.path.join(out_dir, name)
+        if os.path.isfile(p) and name != "grab.txt":
+            note.append("file %s %d bytes" % (name, os.path.getsize(p)))
+    with open(os.path.join(out_dir, "grab.txt"), "w", encoding="utf-8") as f:
+        f.write("\n".join(note) + "\n")
+    print(text.rstrip("\n"))
+    print("grab: %s rc %d, note in %s" % (" ".join(parts), rc, os.path.join(out_dir, "grab.txt")))
+    return 0 if rc == 0 else 1
 
 
 def main(argv):
+    if not argv:
+        print(__doc__)
+        return 2
+    if argv[0] == "grab":
+        return grab(argv[1:])
+    if argv[0] == "report":
+        argv = argv[1:]
     if not argv:
         print(__doc__)
         return 2
@@ -247,22 +447,10 @@ def main(argv):
     elf = None
     if "--elf" in argv:
         elf = argv[argv.index("--elf") + 1]
-    out = []
-    regions = load_regions(os.path.join(dirname, "regions.txt"))
-    first_bad = None
-    for name in sorted(os.listdir(dirname)):
-        if name.startswith("list_") and name.endswith(".bin"):
-            with open(os.path.join(dirname, name), "rb") as f:
-                data = f.read()
-            tag = name[5:-4]
-            bad = check_list(tag, data, regions, dirname, out)
-            first_bad = first_bad or bad
-    hw_lines(dirname, out)
-    cpu_lines(dirname, elf, out)
-    for line in out:
+    lines, rc = report(dirname, elf)
+    for line in lines:
         print(line)
-    print(first_bad and ("BAD " + first_bad) or "no address or bound fault in the list")
-    return 1 if first_bad else 0
+    return rc
 
 
 if __name__ == "__main__":
