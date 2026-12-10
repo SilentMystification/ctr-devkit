@@ -93,7 +93,8 @@ typedef enum {
     DEVUPDATE_REQ_RECOVERY, /* recovery mode starting (no PC request) */
     DEVUPDATE_REQ_QUEUE_RUN, /* a queue entry ended: the library relaunches for the next */
     DEVUPDATE_REQ_SET,       /* a live key=value change */
-    DEVUPDATE_REQ_REBOOT     /* dev recovery: reboot the console back into this title */
+    DEVUPDATE_REQ_REBOOT,    /* dev recovery: reboot the console back into this title */
+    DEVUPDATE_REQ_DUMP       /* the dump command (dump_cmd.c): list, now, full, parts */
 } DevUpdateRequest;
 
 typedef struct {

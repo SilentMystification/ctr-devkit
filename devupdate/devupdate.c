@@ -82,6 +82,7 @@ typedef DuHeader Header;
 #define CMD_QUEUE DU_CMD_QUEUE
 #define CMD_SET DU_CMD_SET
 #define CMD_REBOOT DU_CMD_REBOOT
+#define CMD_DUMP DU_CMD_DUMP
 #define FLAG_RELAUNCH DU_FLAG_RELAUNCH
 #define FLAG_LAUNCH DU_FLAG_LAUNCH
 #define FLAG_VERSION DU_FLAG_VERSION
@@ -964,6 +965,7 @@ static int request_of(u16 cmd) {
     case CMD_QUEUE: return DEVUPDATE_REQ_QUEUE;
     case CMD_SET: return DEVUPDATE_REQ_SET;
     case CMD_REBOOT: return DEVUPDATE_REQ_REBOOT;
+    case CMD_DUMP: return DEVUPDATE_REQ_DUMP;
     default: return DEVUPDATE_REQ_NONE;
     }
 }
@@ -1060,6 +1062,7 @@ static void handle_client(int fd, bool recovery, const char* peer) {
     static const char* const k_start[] = {"Start title"};
     static const char* const k_files[] = {"Files command"};
     static const char* const k_queue[] = {"Queue command"};
+    static const char* const k_dump[] = {"Dump command"};
     switch (h.cmd) {
     case CMD_PING:
         du_view_step("ping");
@@ -1111,6 +1114,12 @@ static void handle_client(int fd, bool recovery, const char* peer) {
     case CMD_PUSH: do_push(fd, &h, args, recovery); break;
     case CMD_SET: do_set(fd, args, recovery); break;
     case CMD_REBOOT: do_reboot(fd); break;
+    case CMD_DUMP:
+        du_view_plan(1, k_dump);
+        du_view_main(0);
+        du_view_step("dump %.23s", args);
+        du_cmd_dump(fd, args);
+        break;
     case CMD_FILES:
         du_view_plan(1, k_files);
         du_view_main(0);

@@ -78,7 +78,7 @@ from pathlib import Path
 
 MAGIC = b"CDU1"
 VERSION = 1
-CMD = {"ping": 1, "push": 2, "restart": 3, "report": 4, "launch": 5, "files": 6, "queue": 7, "set": 8, "reboot": 9,
+CMD = {"ping": 1, "push": 2, "restart": 3, "report": 4, "launch": 5, "files": 6, "queue": 7, "set": 8, "reboot": 9, "dump": 10,
        # 0x100 and up: the supervisor's own commands (supervisor/, include/ctrdk/supervisor.h)
        "sv_status": 0x101, "sv_terminate": 0x102, "sv_launch": 0x103, "sv_watch": 0x104, "sv_reboot": 0x105,
        "sv_exit": 0x106, "sv_title": 0x107, "sv_snap": 0x108, "sv_gdb": 0x109, "sv_autostart": 0x10A,
@@ -1102,15 +1102,16 @@ def files_ls(args, remote=""):
     return out
 
 
-def cmd_dump(args):
+def dump_folder(args):
     """dump pull <dir>: every file of a dump folder (the kit's CPU and hang dumps, dump.h) into -o. Reuses files get and ls;
     the folder is a path with the @sd/ form (the SD card root), e.g. @sd/3ds/PaperMario/hang."""
-    if args.action not in ("ls", "pull") or not args.paths:
+    action, paths = args.words[0], args.words[1:]
+    if not paths:
         raise SystemExit("devupdate: dump ls|pull <@sd/folder> [-o dir]")
-    remote = args.paths[0].rstrip("/")
+    remote = paths[0].rstrip("/")
     try:
         entries = [e for e in files_ls(args, remote) if not e[0]]
-        if args.action == "ls":
+        if action == "ls":
             for _, size, name in sorted(entries, key=lambda e: e[2]):
                 print(f"- {size:>9} {name}")
             return 0
@@ -1124,6 +1125,125 @@ def cmd_dump(args):
         print(f"devupdate: {e}")
         return 1
     return 0
+
+
+
+# --- dump: the app's dumps (crash, hang or on request; the kit's devupdate/dump.c and dump/parts.c) ---------------
+# Request args: "list" | "now" | "full" | <part>... ; options "max=<n>" (the cap, 0 = none) and "sd" (write to the
+# SD card folder "dump/" of the app instead of the socket). Reply, per part: "size <spec> <n>", n raw bytes, "crc
+# <spec> <hex8>" (CRC-32 of the bytes); a part the server will not read gives "refused <spec> <code> <text>"; "done"
+# ends the reply. "list" gives "list part <name>" and "list region <name> <virt hex> <size>" lines.
+DUMP_DEFAULT_MAX = 4 * 1024 * 1024
+DUMP_WORDS = ("cpu", "maps", "gpulist", "gpuregs", "gsp", "cache", "sys", "app")
+DUMP_VERBS = ("list", "now", "full", "pull")
+_DUMP_NUM = r"(?:0[xX][0-9a-fA-F]+|[0-9]+)"
+DUMP_SPEC_RE = re.compile(
+    r"^(?:" + "|".join(DUMP_WORDS) + r"|mem:" + _DUMP_NUM + ":" + _DUMP_NUM + r"|phys:" + _DUMP_NUM + ":" + _DUMP_NUM
+    + r"|hw:" + _DUMP_NUM + ":" + _DUMP_NUM + r"|region:[A-Za-z0-9_.+-]{1,39}(?::" + _DUMP_NUM + ":" + _DUMP_NUM + r")?)$")
+
+
+def dump_argtext(verb, parts, max_bytes=None, sd=False):
+    """The args text of a dump request: the options, then the verb or the part specs (a space between words)."""
+    words = []
+    if max_bytes is not None:
+        words.append(f"max={max_bytes}")
+    if sd:
+        words.append("sd")
+    return " ".join(words + ([verb] if verb else list(parts)))
+
+
+def dump_stream(args, argtext, outdir, on_size=None):
+    """Runs a stream request. Each part is checked against its crc and saved as outdir/<spec>.bin with a note
+    <spec>.txt (spec, size, crc, seconds). Returns (last, parts, lines): parts are dicts spec, size, crc, status."""
+    parts, cur, t0 = [], {}, {}
+
+    def on_line(line, s, buf):
+        f = line.split(" ")
+        if f[0] == "size" and len(f) == 3 and f[2].isdigit():
+            spec, n = f[1], int(f[2])
+            t0[spec] = time.monotonic()
+            if on_size:
+                on_size(spec, n)
+            while len(buf) < n:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+            cur.update(spec=spec, size=n, data=buf[:n], short=len(buf) < n)
+            return buf[n:]
+        if f[0] == "crc" and len(f) == 3 and cur.get("spec") == f[1]:
+            crc = zlib.crc32(cur["data"]) & 0xFFFFFFFF
+            ok = not cur["short"] and crc == int(f[2], 16)
+            status = "ok" if ok else ("short: the console closed in the part" if cur["short"] else "crc mismatch")
+            parts.append({"spec": cur["spec"], "size": cur["size"], "crc": crc, "data": cur["data"], "status": status,
+                          "seconds": time.monotonic() - t0.get(cur["spec"], time.monotonic())})
+            cur.clear()
+            return None
+        if f[0] == "refused" and len(f) >= 2:
+            parts.append({"spec": f[1], "size": 0, "crc": 0, "data": b"", "status": "refused: " + " ".join(f[2:])})
+        return None
+
+    last, lines = request(args, "dump", argtext, on_line=on_line)
+    if cur:  # the console closed inside a part: keep what came, marked short
+        parts.append({"spec": cur["spec"], "size": cur["size"], "crc": 0, "data": cur["data"],
+                      "status": "short: the console closed in the part", "seconds": 0.0})
+    outdir.mkdir(parents=True, exist_ok=True)
+    for p in parts:
+        if p["status"] != "ok":
+            print(f"devupdate: dump {p['spec']}: {p['status']}")
+            continue
+        name = re.sub(r"[^A-Za-z0-9._-]", "_", p["spec"])
+        (outdir / f"{name}.bin").write_bytes(p["data"])
+        (outdir / f"{name}.txt").write_text(f"spec {p['spec']}\nsize {p['size']}\ncrc {p['crc']:08x}\n"
+                                            f"seconds {p['seconds']:.3f}\n")
+        print(f"devupdate: dump {p['spec']} -> {outdir / (name + '.bin')} ({p['size']} bytes, crc {p['crc']:08x}, "
+              f"{p['seconds']:.2f} s)")
+    return last, parts, lines
+
+
+def cmd_dump(args):
+    words = list(args.words)
+    if not words:
+        raise SystemExit("devupdate: dump list | now | full | ls|pull <@sd/folder> | <part>... [--max N] [--sd] [-o dir]")
+    verb = words[0]
+    if verb in ("ls", "pull"):
+        return dump_folder(args)
+    outdir = Path(args.out or "build/dump")
+    if verb == "list":
+        if len(words) != 1:
+            raise SystemExit("devupdate: dump list takes no parts")
+        last, lines = request(args, "dump", "list")
+        for line in lines:
+            if line.startswith("list "):
+                print(f"devupdate: dump {line[5:]}")
+        print(f"devupdate: dump list: {last}")
+        return 0 if last == "done" else 1
+    if verb in ("now", "full"):
+        if len(words) != 1:
+            raise SystemExit(f"devupdate: dump {verb} takes no parts")
+        if verb == "full" and args.max is not None:
+            raise SystemExit("devupdate: dump full has no cap (drop --max)")
+        max_bytes = 0 if verb == "full" else (DUMP_DEFAULT_MAX if args.max is None else args.max)
+        argtext = dump_argtext(verb, [], max_bytes, args.sd)
+    else:
+        bad = [w for w in words if not DUMP_SPEC_RE.match(w)]
+        if bad:
+            raise SystemExit(f"devupdate: dump: bad part spec {bad[0]} (parts: {', '.join(DUMP_WORDS)}, mem:, phys:, "
+                             f"hw:, region:)")
+        max_bytes = DUMP_DEFAULT_MAX if args.max is None else args.max
+        argtext = dump_argtext(None, words, max_bytes, args.sd)
+    if max_bytes is not None and max_bytes < 0:
+        raise SystemExit("devupdate: dump: --max must be 0 (no cap) or more")
+
+    def on_size(spec, n):
+        print(f"devupdate: dump size {spec} {n} bytes", flush=True)
+
+    last, parts, _lines = dump_stream(args, argtext, outdir, on_size)
+    if args.sd:
+        print(f"devupdate: dump: written to the SD folder dump/ of the app (pull it with: dump pull <dir>): {last}")
+    print(f"devupdate: dump: {last}")
+    bad = [p for p in parts if p["status"] != "ok"]
+    return 0 if last == "done" and not bad else 1
 
 
 def cmd_files(args):
@@ -2736,10 +2856,11 @@ def main():
     p.add_argument("--length", type=int, help="get --offset: at most this many bytes")
     p.add_argument("--append", action="store_true", help="get: add only the new bytes to the local file (-o), starting at its size")
     p.add_argument("--partial", action="store_true", help="get --append: also keep a last line without a newline")
-    p = sub.add_parser("dump", help="a dump folder of the console (ctrdk dump.h): ls or pull into -o")
-    p.add_argument("action", choices=["ls", "pull"])
-    p.add_argument("paths", nargs="*", help="the folder, e.g. @sd/3ds/PaperMario/hang")
-    p.add_argument("-o", "--out", help="pull: the local folder (default dump)")
+    p = sub.add_parser("dump", help="the app's dumps: list, now, full, pull <dir>, or part specs, streamed to the host")
+    p.add_argument("words", nargs="+", help="list | now | full | pull <dir> | part specs (cpu gpulist gpuregs sys cache maps gsp app mem:A:L phys:A:L hw:A:L region:N[:O:L])")
+    p.add_argument("--max", type=int, default=None, help="cap of each part in bytes (default 4194304, 0 = none)")
+    p.add_argument("--sd", action="store_true", help="write the parts to the app's SD folder dump/ (no bytes on the socket)")
+    p.add_argument("-o", "--out", help="host folder for the parts (default build/dump); ls|pull: the local folder (default dump)")
     p = sub.add_parser("log",help="the game's latest.log (read-only folder): the last 200 lines")
     p.add_argument("--prev", action="store_true", help="previous.log, the last run's log")
     p.add_argument("--crash", action="store_true", help="crash.txt, the crash handler's report (the same folder)")
@@ -2845,7 +2966,7 @@ def main():
         ap.error("give --ip or set N3DS_IP (Azahar: --ip 127.0.0.1)")
     try:
         return {"ping": cmd_ping, "reboot": cmd_reboot, "push": cmd_push, "restart": cmd_restart, "report": cmd_report, "set": cmd_set,
-                "launch": cmd_launch, "bootstrap": cmd_bootstrap, "files": cmd_files, "dump": cmd_dump, "queue": cmd_queue,
+                "launch": cmd_launch, "bootstrap": cmd_bootstrap, "files": cmd_files, "queue": cmd_queue, "dump": cmd_dump,
                 "log": cmd_log, "supervisor": cmd_supervisor, "loop": cmd_loop,
                 "luma-dumps": cmd_luma_dumps, "debug": cmd_debug}[args.cmd](args)
     except OSError as e:

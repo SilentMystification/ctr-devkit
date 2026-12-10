@@ -302,6 +302,7 @@ static const char* request_word(const DevUpdateProgress* p) {
     case DEVUPDATE_REQ_QUEUE_RUN: return "queue run";
     case DEVUPDATE_REQ_SET: return "set";
     case DEVUPDATE_REQ_REBOOT: return "reboot";
+    case DEVUPDATE_REQ_DUMP: return "dump";
     default: return "-";
     }
 }
