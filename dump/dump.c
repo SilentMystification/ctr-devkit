@@ -547,3 +547,93 @@ CtrdkDumpCpu ctrdk_dump_here(void) {
     c.pc = (uint32_t)(uintptr_t)__builtin_return_address(0);
     return c;
 }
+
+/* ---- streaming: one part as bytes (the devupdate dump command sends it in chunks) ----
+ * part_size: the byte size of a part (refused = 0, reason in reason[]). Byte parts only: mem, region, hw. The text parts
+ * (cpu, maps, sys, ...) are OPEN for streaming and are refused. part_read: n bytes at off of the part into buf; returns the
+ * bytes read, or -1 when refused. Each call checks the range again (the region size, the mapping, the register range). */
+static int stream_ok(const CtrdkPart* p, const char** reason) {
+    if (p->kind == CTRDK_PART_MEM || p->kind == CTRDK_PART_HW || p->kind == CTRDK_PART_REGION) return 1;
+    *reason = "not a byte part (streaming: mem, region, hw)";
+    return 0;
+}
+
+static const RegionRec* find_reg(const char* name) {
+    for (int k = 0; k < s_nregs; k++)
+        if (!strcmp(s_regs[k].name, name)) return &s_regs[k];
+    return NULL;
+}
+
+int ctrdk_dump_part_size(const CtrdkPart* part, uint32_t max, uint32_t* size, const char** reason) {
+    const char* why = "";
+    *size = 0;
+    if (!stream_ok(part, &why)) {
+        if (reason) *reason = why;
+        return 0;
+    }
+    if (part->kind == CTRDK_PART_REGION) {
+        const RegionRec* r = find_reg(part->name);
+        if (!r) {
+            if (reason) *reason = "no such region";
+            return 0;
+        }
+        uint32_t off = part->has_range ? part->addr : 0, len = part->has_range ? part->len : r->size;
+        if (off > r->size || len > r->size - off || len > max) {
+            if (reason) *reason = "outside the region or over the cap";
+            return 0;
+        }
+        *size = len;
+        return 1;
+    }
+    if (!ctrdk_part_range_ok(part->addr, part->len, max)) {
+        if (reason) *reason = "length 0 or over the cap";
+        return 0;
+    }
+    if (part->kind == CTRDK_PART_MEM && !mem_readable_range(part->addr, part->len)) {
+        if (reason) *reason = "not a readable mapped range";
+        return 0;
+    }
+    if (part->kind == CTRDK_PART_HW && !ctrdk_hw_range_known(part->addr, part->len)) {
+        if (reason) *reason = "not a known register range";
+        return 0;
+    }
+    *size = part->len;
+    return 1;
+}
+
+int ctrdk_dump_part_read(const CtrdkPart* part, uint32_t off, void* buf, uint32_t n) {
+    uint32_t total = 0;
+    const char* why = "";
+    if (!stream_ok(part, &why)) return -1;
+    if (part->kind == CTRDK_PART_REGION) {
+        const RegionRec* r = find_reg(part->name);
+        if (!r || off > r->size) return -1;
+        uint32_t left = r->size - off;
+        total = n < left ? n : left;
+        memcpy(buf, (const uint8_t*)r->virt + off, total);
+        return (int)total;
+    }
+    if (off > part->len) return -1;
+    uint32_t left = part->len - off;
+    total = n < left ? n : left;
+    if (part->kind == CTRDK_PART_MEM) {
+        if (!mem_readable_range(part->addr + off, total)) return -1;
+        memcpy(buf, (const void*)(uintptr_t)(part->addr + off), total);
+        return (int)total;
+    }
+    /* HW: whole 0x80 chunks, each read by GSPGPU_ReadHWRegs into a stack copy; a failed chunk gives zeros */
+    if (!ctrdk_hw_range_known(part->addr + off, total)) return -1;
+    uint32_t done = 0;
+    while (done < total) {
+        u32 chunk[HW_CHUNK / 4];
+        uint32_t at = part->addr + off + done;
+        uint32_t base = at & ~0x7Fu;
+        if (R_FAILED(GSPGPU_ReadHWRegs(base, chunk, (u8)HW_CHUNK))) memset(chunk, 0, sizeof chunk);
+        uint32_t skip = at - base;
+        uint32_t take = HW_CHUNK - skip;
+        if (take > total - done) take = total - done;
+        memcpy((uint8_t*)buf + done, (const uint8_t*)chunk + skip, take);
+        done += take;
+    }
+    return (int)done;
+}
