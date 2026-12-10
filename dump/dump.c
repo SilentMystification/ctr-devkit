@@ -13,6 +13,7 @@
 #include <3ds.h>
 
 #include "ctrdk/dump.h"
+#include "ctrdk/dump_parts.h"
 
 #define DUMP_PATH_MAX 200
 #define DUMP_PROVIDERS 4
@@ -94,6 +95,15 @@ static int readable(uint32_t addr) {
     return (mi.perm & MEMPERM_READ) != 0 && mi.state != MEMSTATE_FREE;
 }
 
+/* ---- cache view check, flush ring, GPU queue state (see the functions below) ---- */
+static void cache_check(const char* name, const void* virt, uint32_t size);
+static gxCmdQueue_s* s_gpu_q;
+static uint8_t* s_scratch;
+static uint32_t s_scratch_n;
+static int s_gpu_stuck;
+static void ptr_dumps(const CtrdkDumpCpu* cpu);
+void ctrdk_dump_maps(void);
+
 int ctrdk_dump_begin(const char* dir) {
     if (!dir || strlen(dir) >= DUMP_PATH_MAX) return 0;
     strcpy(s_dir, dir);
@@ -122,6 +132,7 @@ void ctrdk_dump_region(const char* name, const void* virt, uint32_t size) {
     snprintf(file, sizeof file, "region_%s.bin", name);
     put_path(file, virt, size);
     reg_line("%s %08lx %08lx %08lx bytes\n", name, (unsigned long)(uintptr_t)virt, (unsigned long)phys_of(virt), (unsigned long)size);
+    cache_check(name, virt, size);
 }
 
 void ctrdk_dump_note(const char* name, const void* virt, uint32_t size) {
@@ -179,6 +190,11 @@ void ctrdk_dump_cpu(const CtrdkDumpCpu* cpu) {
     if (cpu->lr > DUMP_CODE_HALF && readable(cpu->lr - DUMP_CODE_HALF) && readable(cpu->lr + DUMP_CODE_HALF - 4u))
         put_path("code_lr.bin", (const void*)(uintptr_t)(cpu->lr - DUMP_CODE_HALF), 2 * DUMP_CODE_HALF);
 
+    ctrdk_dump_maps();
+    ptr_dumps(cpu);
+}
+
+void ctrdk_dump_maps(void) {
     /* the memory map: a walk of svcQueryMemory from 0 up (the first region of each query is the one at addr) */
     static char map[DUMP_MAP_MAX * 48];
     int mn = 0;
@@ -206,4 +222,328 @@ int ctrdk_dump_run(const char* dir, const CtrdkDumpCpu* cpu) {
     ctrdk_dump_providers();
     ctrdk_dump_end();
     return 1;
+}
+
+/* ---- flush ring: the last GSPGPU_FlushDataCache calls the app made (ctrdk_dump_note_flush) ---- */
+#define FLUSH_RING 64
+typedef struct {
+    uintptr_t addr;
+    uint32_t size;
+    uint32_t seq;
+} FlushRec;
+static FlushRec s_flush[FLUSH_RING];
+static uint32_t s_flush_seq;
+
+void ctrdk_dump_note_flush(const void* ptr, uint32_t size) {
+    if (!size) return;
+    FlushRec* r = &s_flush[s_flush_seq % FLUSH_RING];
+    r->addr = (uintptr_t)ptr;
+    r->size = size;
+    r->seq = s_flush_seq++;
+}
+
+/* The newest flush that overlaps addr..addr+size, or NULL. */
+static const FlushRec* last_flush(uintptr_t addr, uint32_t size) {
+    const FlushRec* best = NULL;
+    for (int i = 0; i < FLUSH_RING; i++) {
+        const FlushRec* r = &s_flush[i];
+        if (!r->size) continue;
+        if (r->addr < addr + size && addr < r->addr + r->size && (!best || r->seq > best->seq)) best = r;
+    }
+    return best;
+}
+
+/* ---- GPU: the queue and the scratch the RAM view DMA writes ---- */
+void ctrdk_dump_set_gpu(void* queue, void* scratch, uint32_t scratch_size) {
+    s_gpu_q = (gxCmdQueue_s*)queue;
+    s_scratch = (uint8_t*)scratch;
+    s_scratch_n = scratch_size;
+    s_gpu_stuck = 0;
+}
+
+/* The RAM view of virt..+n: a GSP DMA copy into dst, no cache flush before it. 1 = done in 200 ms, 0 = the queue did not
+ * finish (stuck), -1 = no room in the queue, -2 = the request failed. */
+static int dma_read(const void* virt, void* dst, uint32_t n) {
+    gxCmdQueue_s* q = s_gpu_q;
+    if (!q) return -2;
+    if ((unsigned)q->numEntries + 4u >= (unsigned)q->maxEntries) return -1;
+    if (R_FAILED(GX_RequestDma((u32*)virt, (u32*)dst, n))) return -2;
+    gxCmdQueueRun(q);
+    return gxCmdQueueWait(q, 200000000LL) ? 1 : 0;
+}
+
+/* The cache view check of one region: View A is the CPU view (the bytes read now), View B the RAM view (DMA). The diff
+ * runs (offset, length) are the bytes the CPU wrote and did not flush. Lines go to cachecheck.txt. */
+static void cache_check(const char* name, const void* virt, uint32_t size) {
+    char line[160];
+    int n = snprintf(line, sizeof line, "region %s size %lu\n", name, (unsigned long)size);
+    append_path("cachecheck.txt", line, (uint32_t)n);
+    const FlushRec* f = last_flush((uintptr_t)virt, size);
+    n = f ? snprintf(line, sizeof line, "flush %s seq %lu size %lu\n", name, (unsigned long)f->seq, (unsigned long)f->size)
+          : snprintf(line, sizeof line, "flush %s none in the last %d\n", name, FLUSH_RING);
+    append_path("cachecheck.txt", line, (uint32_t)n);
+    if (!s_gpu_q || !s_scratch || size > s_scratch_n) return;
+    if (s_gpu_stuck) {
+        append_path("cachecheck.txt", "cachecheck: queue stuck, no RAM view\n", 39);
+        return;
+    }
+    int rc = dma_read(virt, s_scratch, size);
+    if (rc == 0) {
+        s_gpu_stuck = 1;
+        append_path("cachecheck.txt", "cachecheck: queue stuck, no RAM view\n", 39);
+        return;
+    }
+    if (rc < 0) {
+        n = snprintf(line, sizeof line, "cachecheck: %s no RAM view (%s)\n", name, rc == -1 ? "queue full" : "request failed");
+        append_path("cachecheck.txt", line, (uint32_t)n);
+        return;
+    }
+    const uint8_t* a = (const uint8_t*)virt;
+    uint32_t runs = 0;
+    for (uint32_t i = 0; i < size;) {
+        if (a[i] == s_scratch[i]) {
+            i++;
+            continue;
+        }
+        uint32_t j = i;
+        while (j < size && a[j] != s_scratch[j]) j++;
+        runs++;
+        if (runs <= 64) {
+            n = snprintf(line, sizeof line, "diff %08lx %lu\n", (unsigned long)i, (unsigned long)(j - i));
+            append_path("cachecheck.txt", line, (uint32_t)n);
+        }
+        i = j;
+    }
+    n = snprintf(line, sizeof line, "cachecheck: %s diff runs %lu\n", name, (unsigned long)runs);
+    append_path("cachecheck.txt", line, (uint32_t)n);
+}
+
+/* ---- the registered regions (region:<name> and the cache check of every region) ---- */
+#define REG_MAX 24
+typedef struct {
+    char name[32];
+    const void* virt;
+    uint32_t size;
+} RegionRec;
+static RegionRec s_regs[REG_MAX];
+static int s_nregs;
+
+void ctrdk_dump_register(const char* name, const void* virt, uint32_t size) {
+    if (!name || !virt || !size || s_nregs >= REG_MAX) return;
+    RegionRec* r = &s_regs[s_nregs++];
+    snprintf(r->name, sizeof r->name, "%s", name);
+    r->virt = virt;
+    r->size = size;
+}
+
+/* ---- pointer dumps: 4 KB around each register that holds a pointer (a fault only: regs is set) ---- */
+static void ptr_dumps(const CtrdkDumpCpu* cpu) {
+    if (!cpu || !cpu->regs) return;
+    for (int i = 0; i <= 13; i++) {
+        uint32_t v = i < 13 ? cpu->regs[i] : cpu->lr;
+        if (v < DUMP_STACK_HALF || !readable(v - DUMP_STACK_HALF) || !readable(v + DUMP_STACK_HALF - 4u)) continue;
+        char name[24];
+        snprintf(name, sizeof name, i < 13 ? "ptr_r%d.bin" : "ptr_lr.bin", i);
+        put_path(name, (const void*)(uintptr_t)(v - DUMP_STACK_HALF), 2 * DUMP_STACK_HALF);
+    }
+}
+
+/* ---- the GX queue in flight: queue.bin and list_e<i>.bin for each command list (id 01) ---- */
+void ctrdk_dump_gpu_queue(void) {
+    gxCmdQueue_s* q = s_gpu_q;
+    if (!q || !q->entries) return;
+    unsigned cur = q->curEntry, last = q->lastEntry, mx = q->maxEntries;
+    if (cur > mx) cur = mx;
+    if (last > cur) last = cur;
+    if (cur - last > 127u) last = cur - 127u;
+    u32 head[4] = {q->numEntries, cur, last, 0};
+    static u32 buf[4 + 8 * 127]; /* static: 4 KB, the queue copy of the header and the entries */
+    memcpy(buf, head, 16);
+    memcpy(&buf[4], &q->entries[last], (cur - last) * sizeof(gxCmdEntry_s));
+    put_path("queue.bin", buf, 16u + (cur - last) * (uint32_t)sizeof(gxCmdEntry_s));
+    for (unsigned i = last; i < cur; i++) {
+        const gxCmdEntry_s* e = &q->entries[i];
+        if ((e->data[0] & 0xFFu) != 0x01u) continue;
+        char tag[16];
+        snprintf(tag, sizeof tag, "e%u", i);
+        ctrdk_dump_gpu_list(tag, (const void*)(uintptr_t)e->data[1], e->data[2]);
+    }
+}
+
+/* ---- sys.txt: the tick, process and system info (svc results are written as they are, with the result code) ---- */
+void ctrdk_dump_sys(void) {
+    char t[1024];
+    int n = 0;
+    n += snprintf(t + n, sizeof t - (size_t)n, "tick %llu\n", (unsigned long long)svcGetSystemTick());
+    for (u32 type = 0; type <= 4; type++) {
+        s64 v = 0;
+        Result r = svcGetProcessInfo(&v, CUR_PROCESS_HANDLE, type);
+        n += snprintf(t + n, sizeof t - (size_t)n, "process %lu rc %08lx value %lld\n", (unsigned long)type, (unsigned long)r, (long long)v);
+    }
+    for (u32 type = 0; type <= 2; type++)
+        for (s32 param = 0; param <= 3; param++) {
+            s64 v = 0;
+            Result r = svcGetSystemInfo(&v, type, param);
+            n += snprintf(t + n, sizeof t - (size_t)n, "system %lu %ld rc %08lx value %lld\n", (unsigned long)type, (long)param, (unsigned long)r, (long long)v);
+        }
+    n += snprintf(t + n, sizeof t - (size_t)n, "memory app used %lu size %lu system used %lu base used %lu linear free %lu\n",
+                  (unsigned long)osGetMemRegionUsed(MEMREGION_APPLICATION), (unsigned long)osGetMemRegionSize(MEMREGION_APPLICATION),
+                  (unsigned long)osGetMemRegionUsed(MEMREGION_SYSTEM), (unsigned long)osGetMemRegionUsed(MEMREGION_BASE),
+                  (unsigned long)linearSpaceFree());
+    if (n >= (int)sizeof t) n = (int)sizeof t - 1;
+    put_path("sys.txt", t, (uint32_t)n);
+}
+
+/* ---- gsp.bin: the GSP shared memory of the process (libctru maps it at 0x10002000; GUESS from libctru, OPEN until read) ---- */
+void ctrdk_dump_gsp(void) {
+    if (readable(0x10002000u) && readable(0x10002000u + 0xFFCu)) put_path("gspshared.bin", (const void*)0x10002000u, 0x1000u);
+    else put_path("gspshared.txt", "gsp shared memory at 0x10002000 is not readable\n", 47);
+}
+
+/* ---- a part by name: a range of memory or a register range, safe before the read ---- */
+static int mem_readable_range(uint32_t addr, uint32_t len) {
+    uint32_t end = addr + len;
+    uint32_t at = addr;
+    while (at < end) {
+        MemInfo mi;
+        PageInfo pi;
+        if (R_FAILED(svcQueryMemory(&mi, &pi, at)) || mi.size == 0) return 0;
+        if (!(mi.perm & MEMPERM_READ) || mi.state == MEMSTATE_FREE) return 0;
+        uint32_t next = mi.base_addr + mi.size;
+        if (next <= at) return 0;
+        at = next;
+    }
+    return 1;
+}
+
+/* Runs the named parts into dir. Each part writes its own file; parts.txt gets one line per part with its result. Caps
+ * every length at max (the caller's --max). cpu is the fault state, or NULL for a live dump (the caller's sp and lr). */
+int ctrdk_dump_parts(const char* dir, const char* const* specs, int count, uint32_t max, const CtrdkDumpCpu* cpu) {
+    if (!ctrdk_dump_begin(dir)) return 0;
+    for (int i = 0; i < count; i++) {
+        CtrdkPart p;
+        char line[200];
+        int n;
+        if (!ctrdk_part_parse(specs[i], &p)) {
+            n = snprintf(line, sizeof line, "part %s bad spec\n", specs[i]);
+            append_path("parts.txt", line, (uint32_t)n);
+            continue;
+        }
+        switch (p.kind) {
+        case CTRDK_PART_CPU: {
+            CtrdkDumpCpu live = ctrdk_dump_here();
+            ctrdk_dump_cpu(cpu ? cpu : &live);
+            break;
+        }
+        case CTRDK_PART_MAPS:
+            ctrdk_dump_maps();
+            break;
+        case CTRDK_PART_GPULIST:
+            ctrdk_dump_gpu_queue();
+            break;
+        case CTRDK_PART_GPUREGS:
+            ctrdk_dump_hwregs(0x1EF00000u, 0x2000u);
+            ctrdk_dump_hwregs(0x1EB00000u, 0x100u);
+            break;
+        case CTRDK_PART_GSP:
+            ctrdk_dump_gsp();
+            break;
+        case CTRDK_PART_CACHE:
+            for (int r = 0; r < s_nregs; r++) ctrdk_dump_region(s_regs[r].name, s_regs[r].virt, s_regs[r].size > max ? max : s_regs[r].size);
+            break;
+        case CTRDK_PART_SYS:
+            ctrdk_dump_sys();
+            break;
+        case CTRDK_PART_APP:
+            ctrdk_dump_providers();
+            break;
+        case CTRDK_PART_MEM: {
+            if (!ctrdk_part_range_ok(p.addr, p.len, max) || !mem_readable_range(p.addr, p.len)) {
+                n = snprintf(line, sizeof line, "part %s refused: not a readable mapped range of at most %lu bytes\n", specs[i], (unsigned long)max);
+                append_path("parts.txt", line, (uint32_t)n);
+                break;
+            }
+            char file[64];
+            snprintf(file, sizeof file, "mem_%08lx_%lu.bin", (unsigned long)p.addr, (unsigned long)p.len);
+            put_path(file, (const void*)(uintptr_t)p.addr, p.len);
+            break;
+        }
+        case CTRDK_PART_PHYS: {
+            /* FCRAM is the linear mapping (0x14000000 = 0x20000000), VRAM is 0x1F000000 = 0x18000000 */
+            uint32_t virt = 0;
+            if (!ctrdk_part_range_ok(p.addr, p.len, max) || !ctrdk_phys_range_known(p.addr, p.len) || !s_scratch || p.len > s_scratch_n) {
+                n = snprintf(line, sizeof line, "part %s refused: not a known physical range, or no GPU scratch\n", specs[i]);
+                append_path("parts.txt", line, (uint32_t)n);
+                break;
+            }
+            virt = p.addr >= 0x20000000u ? p.addr - 0x20000000u + 0x14000000u : p.addr - 0x18000000u + 0x1F000000u;
+            int rc = dma_read((const void*)(uintptr_t)virt, s_scratch, p.len);
+            if (rc != 1) {
+                n = snprintf(line, sizeof line, "part %s no DMA result (%d)\n", specs[i], rc);
+                append_path("parts.txt", line, (uint32_t)n);
+                break;
+            }
+            char file[64];
+            snprintf(file, sizeof file, "phys_%08lx_%lu.bin", (unsigned long)p.addr, (unsigned long)p.len);
+            put_path(file, s_scratch, p.len);
+            break;
+        }
+        case CTRDK_PART_REGION: {
+            const RegionRec* r = NULL;
+            for (int k = 0; k < s_nregs && !r; k++)
+                if (!strcmp(s_regs[k].name, p.name)) r = &s_regs[k];
+            if (!r) {
+                n = snprintf(line, sizeof line, "part %s refused: no such region\n", specs[i]);
+                append_path("parts.txt", line, (uint32_t)n);
+                break;
+            }
+            uint32_t off = p.has_range ? p.addr : 0, len = p.has_range ? p.len : r->size;
+            if (off > r->size || len > r->size - off || len > max) {
+                n = snprintf(line, sizeof line, "part %s refused: outside the region (size %lu)\n", specs[i], (unsigned long)r->size);
+                append_path("parts.txt", line, (uint32_t)n);
+                break;
+            }
+            char file[64];
+            snprintf(file, sizeof file, "part_%s_%lu_%lu.bin", p.name, (unsigned long)off, (unsigned long)len);
+            put_path(file, (const uint8_t*)r->virt + off, len);
+            break;
+        }
+        case CTRDK_PART_HW:
+            if (!ctrdk_hw_range_known(p.addr, p.len) || !ctrdk_part_range_ok(p.addr, p.len, max)) {
+                n = snprintf(line, sizeof line, "part %s refused: not a known register range\n", specs[i]);
+                append_path("parts.txt", line, (uint32_t)n);
+                break;
+            }
+            ctrdk_dump_hwregs(p.addr, (p.len + 0x7Fu) & ~0x7Fu);
+            break;
+        default:
+            break;
+        }
+        n = snprintf(line, sizeof line, "part %s done\n", specs[i]);
+        append_path("parts.txt", line, (uint32_t)n);
+    }
+    ctrdk_dump_end();
+    return 1;
+}
+
+/* The full dump (CHANGE 4): every part of the list, every registered region with bytes, the whole memory map, the register
+ * ranges. The same path as the targeted parts (ctrdk_dump_parts), with the length cap lifted. The thread stacks are the
+ * crash handler's table (crash.c), not here. */
+int ctrdk_dump_full(const char* dir, const CtrdkDumpCpu* cpu) {
+    static const char* const all[] = {"cpu", "maps", "gpulist", "gpuregs", "gsp", "cache", "sys", "app",
+                                      "hw:0x1EF00000:0x2000", "hw:0x1EB00000:0x100", "hw:0x1ED02000:0x100"};
+    return ctrdk_dump_parts(dir, all, (int)(sizeof all / sizeof all[0]), 0xFFFFFFFFu, cpu);
+}
+
+/* A live dump's CPU state: the caller's sp and the return address (no fault registers). */
+CtrdkDumpCpu ctrdk_dump_here(void) {
+    CtrdkDumpCpu c;
+    memset(&c, 0, sizeof c);
+    c.kind = "live";
+    c.thread = "caller";
+    uint32_t sp;
+    __asm__ volatile("mov %0, sp" : "=r"(sp));
+    c.sp = sp;
+    c.pc = (uint32_t)(uintptr_t)__builtin_return_address(0);
+    return c;
 }

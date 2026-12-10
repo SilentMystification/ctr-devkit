@@ -74,6 +74,29 @@ void ctrdk_dump_gpu_list(const char* tag, const void* list, uint32_t size);
 /* The GPU hardware registers from addr for len bytes (len a multiple of 0x80), appended to hwregs.bin. */
 void ctrdk_dump_hwregs(uint32_t addr, uint32_t len);
 
+/* ---- parts and the GPU and cache checks (targeted grabs; see dump_parts.h for the spec) ---- */
+/* The app's GX queue (a gxCmdQueue_s*, as void*) and a linear scratch buffer of scratch_size bytes. With them the kit
+ * runs the RAM view of every region (a GSP DMA copy, no cache flush) and the gpulist part. Call once at start. */
+void ctrdk_dump_set_gpu(void* queue, void* scratch, uint32_t scratch_size);
+/* Records a GSPGPU_FlushDataCache call (the last 64 are kept). The app calls it at each flush site. */
+void ctrdk_dump_note_flush(const void* ptr, uint32_t size);
+/* A region the app names for region:<name>, and for the cache check. Up to 24. */
+void ctrdk_dump_register(const char* name, const void* virt, uint32_t size);
+/* The GX queue in flight (queue.bin, list_e<i>.bin), the memory map (memmap.txt), the system info (sys.txt), the GSP
+ * shared memory (gspshared.bin). Between begin and end. */
+void ctrdk_dump_gpu_queue(void);
+void ctrdk_dump_maps(void);
+void ctrdk_dump_sys(void);
+void ctrdk_dump_gsp(void);
+/* The CPU state of the caller (sp and the return address), for a live dump. */
+CtrdkDumpCpu ctrdk_dump_here(void);
+/* Runs the named parts into dir (cpu, maps, gpulist, gpuregs, gsp, cache, sys, app, mem:<addr>:<len>, phys:<addr>:<len>,
+ * region:<name>[:<off>:<len>], hw:<addr>:<len>). Each part writes its files; parts.txt has one line per part. max caps every
+ * length (the default is 4 MB). cpu is the fault state, or NULL for a live dump. Returns 0 if the directory failed. */
+int ctrdk_dump_parts(const char* dir, const char* const* specs, int count, uint32_t max, const CtrdkDumpCpu* cpu);
+/* The full dump: every part, every registered region, the whole map, the register ranges; no length cap. */
+int ctrdk_dump_full(const char* dir, const CtrdkDumpCpu* cpu);
+
 #ifdef __cplusplus
 }
 #endif

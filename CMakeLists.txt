@@ -21,7 +21,7 @@ target_include_directories(ctrdk_fbtext PUBLIC "${CMAKE_CURRENT_LIST_DIR}/includ
 target_compile_options(ctrdk_fbtext PRIVATE ${CTRDK_FLAGS})
 
 # The dump directory writer (dump.h): no stdio, no malloc. A game that writes its own dumps links it alone.
-add_library(ctrdk_dump STATIC "${CMAKE_CURRENT_LIST_DIR}/dump/dump.c")
+add_library(ctrdk_dump STATIC "${CMAKE_CURRENT_LIST_DIR}/dump/dump.c" "${CMAKE_CURRENT_LIST_DIR}/dump/parts.c")
 target_include_directories(ctrdk_dump PUBLIC "${CMAKE_CURRENT_LIST_DIR}/include")
 target_compile_options(ctrdk_dump PRIVATE ${CTRDK_FLAGS})
 target_link_libraries(ctrdk_dump PUBLIC ctru)

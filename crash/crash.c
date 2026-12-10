@@ -980,7 +980,22 @@ static void crash_report(CrashInfo* ci, int thread_dump_stuck) {
      * even that did not do it; with recovery a missed deadline only hands START to the watchdog thread. */
     /* DUMP: the dump directory (CrashConfig.dump_dir): the CPU files, the thread table and the app's providers. Before the
      * screen, so a missed deadline still leaves the files. */
-    if (s_cfg.dump_dir != NULL && ctrdk_dump_begin(s_cfg.dump_dir)) {
+    if (s_cfg.dump_dir != NULL && s_cfg.dump_full_on_fault) {
+        CtrdkDumpCpu fc;
+        memset(&fc, 0, sizeof(fc));
+        fc.kind = ci->kind;
+        fc.thread = ci->thread;
+        fc.pc = ci->pc;
+        fc.lr = ci->lr;
+        fc.sp = ci->sp;
+        fc.far = ci->far;
+        fc.fsr = ci->fsr;
+        fc.cpsr = ci->cpsr;
+        fc.regs = ci->regs;
+        fc.linear_free = s_info.linear_largest != NULL ? s_info.linear_largest() : 0;
+        ctrdk_dump_full(s_cfg.dump_dir, &fc);
+        crash_printf("[CRASH] full dump written: %s", s_cfg.dump_dir);
+    } else if (s_cfg.dump_dir != NULL && ctrdk_dump_begin(s_cfg.dump_dir)) {
         CtrdkDumpCpu dc;
         memset(&dc, 0, sizeof(dc));
         dc.kind = ci->kind;
@@ -1003,6 +1018,8 @@ static void crash_report(CrashInfo* ci, int thread_dump_stuck) {
             tn += w;
         }
         ctrdk_dump_file("threads.txt", tl, (uint32_t)tn);
+        ctrdk_dump_maps();
+        ctrdk_dump_sys();
         ctrdk_dump_providers();
         ctrdk_dump_end();
         crash_printf("[CRASH] dump written: %s", s_cfg.dump_dir);

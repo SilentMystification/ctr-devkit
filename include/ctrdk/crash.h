@@ -171,6 +171,8 @@ typedef struct {
     /* Dump directory (dump.h): every crash and hang report writes the CPU files and the app's providers there, before
      * the screen. NULL = no dump. Added last: an app that zero-fills the config is unchanged. */
     const char* dump_dir;
+    /* true: a fault or hang writes the full dump (ctrdk_dump_full) instead of the small set. */
+    bool dump_full_on_fault;
 } CrashConfig;
 
 /* crash_setup + crash_start. */
