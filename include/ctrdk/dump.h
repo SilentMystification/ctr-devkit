@@ -96,10 +96,15 @@ CtrdkDumpCpu ctrdk_dump_here(void);
  * region:<name>[:<off>:<len>], hw:<addr>:<len>). Each part writes its files; parts.txt has one line per part. max caps every
  * length (the default is 4 MB). cpu is the fault state, or NULL for a live dump. Returns 0 if the directory failed. */
 int ctrdk_dump_parts(const char* dir, const char* const* specs, int count, uint32_t max, const CtrdkDumpCpu* cpu);
-/* Streaming (one part as bytes, for the devupdate dump command). part_size: refused = 0 with a reason; byte parts only
+/* Streaming (one part as bytes or, for the text parts, rendered text; text parts are rendered on dump_part_size and
+ * kept for the reads until the next text part or dump_part_release, for the devupdate dump command). part_size: refused = 0 with a reason; byte parts only
  * (mem, region, hw). part_read: the bytes read at off (at most n), or -1 when refused. Parse the spec with ctrdk_part_parse. */
 int ctrdk_dump_part_size(const CtrdkPart* part, uint32_t max, uint32_t* size, const char** reason);
 int ctrdk_dump_part_read(const CtrdkPart* part, uint32_t off, void* buf, uint32_t n);
+/* Frees the rendered text of the last text part (dump_part_size renders it). */
+void ctrdk_dump_part_release(void);
+/* The registered regions as "name size" lines into out. Returns the length (for dump list). */
+int ctrdk_dump_region_list(char* out, uint32_t n);
 /* The full dump: every part, every registered region, the whole map, the register ranges; no length cap. */
 int ctrdk_dump_full(const char* dir, const CtrdkDumpCpu* cpu);
 

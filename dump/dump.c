@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -555,42 +556,205 @@ CtrdkDumpCpu ctrdk_dump_here(void) {
 }
 
 /* ---- streaming: one part as bytes (the devupdate dump command sends it in chunks) ----
- * part_size: the byte size of a part (refused = 0, reason in reason[]). Byte parts only: mem, region, hw. The text parts
- * (cpu, maps, sys, ...) are OPEN for streaming and are refused. part_read: n bytes at off of the part into buf; returns the
- * bytes read, or -1 when refused. Each call checks the range again (the region size, the mapping, the register range). */
-static int stream_ok(const CtrdkPart* p, const char** reason) {
-    if (p->kind == CTRDK_PART_MEM || p->kind == CTRDK_PART_HW || p->kind == CTRDK_PART_REGION) return 1;
-    *reason = "not a byte part (streaming: mem, region, hw)";
-    return 0;
+ * Byte parts (mem, region, hw) are read where they are. Text parts (cpu, maps, gpulist, gpuregs, gsp, cache, sys) are
+ * rendered once into a heap buffer by ctrdk_dump_part_size, kept for the reads of the same kind, and freed by
+ * ctrdk_dump_part_release (or by the next text part). The heap is used here only: the file writers above do not
+ * allocate. app is refused: the providers write files, they cannot be streamed. */
+typedef struct {
+    char* b;
+    uint32_t n, cap;
+    int oom;
+} TBuf;
+
+static void tb_put(TBuf* t, const char* s, uint32_t len) {
+    if (t->oom || !len) return;
+    if (t->n + len + 1u > t->cap) {
+        uint32_t nc = (t->n + len + 1u) * 2u + 256u;
+        char* nb = (char*)realloc(t->b, nc);
+        if (!nb) {
+            t->oom = 1;
+            return;
+        }
+        t->b = nb;
+        t->cap = nc;
+    }
+    memcpy(t->b + t->n, s, len);
+    t->n += len;
+    t->b[t->n] = 0;
 }
 
-static const RegionRec* find_reg(const char* name) {
-    for (int k = 0; k < s_nregs; k++)
-        if (!strcmp(s_regs[k].name, name)) return &s_regs[k];
-    return NULL;
+static void tb_fmt(TBuf* t, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+static void tb_fmt(TBuf* t, const char* fmt, ...) {
+    char line[160];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    if (n >= (int)sizeof line) n = (int)sizeof line - 1;
+    tb_put(t, line, (uint32_t)n);
 }
 
-int ctrdk_dump_part_size(const CtrdkPart* part, uint32_t max, uint32_t* size, const char** reason) {
-    const char* why = "";
-    *size = 0;
-    if (!stream_ok(part, &why)) {
-        if (reason) *reason = why;
+static CtrdkPartKind s_tx_kind;
+static char* s_tx;
+static uint32_t s_tx_n;
+
+void ctrdk_dump_part_release(void) {
+    free(s_tx);
+    s_tx = NULL;
+    s_tx_n = 0;
+    s_tx_kind = CTRDK_PART_BAD;
+}
+
+static void render_cpu_live(TBuf* t) {
+    CtrdkDumpCpu live = ctrdk_dump_here();
+    tb_fmt(t, "kind %s\nthread %s\npc %08lx lr %08lx sp %08lx\n", live.kind, live.thread, (unsigned long)live.pc,
+           (unsigned long)live.lr, (unsigned long)live.sp);
+    tb_fmt(t, "heap app %lu sys %lu base %lu linear free %lu\n", (unsigned long)osGetMemRegionUsed(MEMREGION_APPLICATION),
+           (unsigned long)osGetMemRegionUsed(MEMREGION_SYSTEM), (unsigned long)osGetMemRegionUsed(MEMREGION_BASE),
+           (unsigned long)linearSpaceFree());
+}
+
+static void render_maps(TBuf* t) {
+    uint32_t addr = 0;
+    for (int i = 0; i < DUMP_MAP_MAX; i++) {
+        MemInfo mi;
+        PageInfo pi;
+        if (R_FAILED(svcQueryMemory(&mi, &pi, addr)) || mi.size == 0) break;
+        tb_fmt(t, "%08lx %08lx perm %02lx state %02lx\n", (unsigned long)mi.base_addr, (unsigned long)mi.size,
+               (unsigned long)mi.perm, (unsigned long)mi.state);
+        if (mi.base_addr + mi.size <= addr) break;
+        addr = mi.base_addr + mi.size;
+        if (!addr) break;
+    }
+}
+
+static void render_gpulist(TBuf* t) {
+    gxCmdQueue_s* q = s_gpu_q;
+    if (!q || !q->entries) {
+        tb_fmt(t, "gpulist: no GPU queue set (ctrdk_dump_set_gpu)\n");
+        return;
+    }
+    unsigned cur = q->curEntry, last = q->lastEntry, mx = q->maxEntries;
+    if (cur > mx) cur = mx;
+    if (last > cur) last = cur;
+    tb_fmt(t, "num %u cur %u last %u\n", (unsigned)q->numEntries, cur, last);
+    for (unsigned i = last; i < cur; i++) {
+        const gxCmdEntry_s* e = &q->entries[i];
+        tb_fmt(t, "e%u id %02lx %08lx %08lx %08lx\n", i, (unsigned long)(e->data[0] & 0xFFu), (unsigned long)e->data[1],
+               (unsigned long)e->data[2], (unsigned long)e->data[3]);
+    }
+}
+
+static void render_gpuregs(TBuf* t) {
+    /* the PICA registers, 16 bytes a line, read in 0x80 chunks; a failed chunk is noted and reads as zeros */
+    for (uint32_t off = 0; off < 0x2000u; off += 0x80u) {
+        u32 chunk[0x80 / 4];
+        Result res = GSPGPU_ReadHWRegs(0x1EF00000u + off, chunk, (u8)0x80);
+        if (R_FAILED(res)) {
+            memset(chunk, 0, sizeof chunk);
+            tb_fmt(t, "chunk %08lx failed %08lx\n", (unsigned long)(0x1EF00000u + off), (unsigned long)res);
+        }
+        for (uint32_t k = 0; k < 0x80u; k += 16u)
+            tb_fmt(t, "%08lx %08lx %08lx %08lx %08lx\n", (unsigned long)(0x1EF00000u + off + k), (unsigned long)chunk[k / 4],
+                   (unsigned long)chunk[k / 4 + 1], (unsigned long)chunk[k / 4 + 2], (unsigned long)chunk[k / 4 + 3]);
+    }
+}
+
+static void render_sys(TBuf* t) {
+    tb_fmt(t, "tick %llu\n", (unsigned long long)svcGetSystemTick());
+    for (u32 type = 0; type <= 4; type++) {
+        s64 v = 0;
+        Result r = svcGetProcessInfo(&v, CUR_PROCESS_HANDLE, type);
+        tb_fmt(t, "process %lu rc %08lx value %lld\n", (unsigned long)type, (unsigned long)r, (long long)v);
+    }
+    for (u32 type = 0; type <= 2; type++)
+        for (s32 param = 0; param <= 3; param++) {
+            s64 v = 0;
+            Result r = svcGetSystemInfo(&v, type, param);
+            tb_fmt(t, "system %lu %ld rc %08lx value %lld\n", (unsigned long)type, (long)param, (unsigned long)r, (long long)v);
+        }
+    tb_fmt(t, "memory app used %lu size %lu system used %lu base used %lu linear free %lu\n",
+           (unsigned long)osGetMemRegionUsed(MEMREGION_APPLICATION), (unsigned long)osGetMemRegionSize(MEMREGION_APPLICATION),
+           (unsigned long)osGetMemRegionUsed(MEMREGION_SYSTEM), (unsigned long)osGetMemRegionUsed(MEMREGION_BASE),
+           (unsigned long)linearSpaceFree());
+}
+
+static void render_cache(TBuf* t) {
+    for (int r = 0; r < s_nregs; r++) {
+        const RegionRec* g = &s_regs[r];
+        if (!s_gpu_q || !s_scratch || g->size > s_scratch_n) {
+            tb_fmt(t, "%s size %lu no RAM view (no GPU queue or scratch too small)\n", g->name, (unsigned long)g->size);
+            continue;
+        }
+        int rc = dma_read(g->virt, s_scratch, g->size);
+        if (rc != 1) {
+            tb_fmt(t, "%s size %lu no RAM view (dma %d)\n", g->name, (unsigned long)g->size, rc);
+            continue;
+        }
+        const uint8_t* a = (const uint8_t*)g->virt;
+        uint32_t runs = 0;
+        for (uint32_t k = 0; k < g->size;) {
+            if (a[k] == s_scratch[k]) {
+                k++;
+                continue;
+            }
+            uint32_t j = k;
+            while (j < g->size && a[j] != s_scratch[j]) j++;
+            runs++;
+            if (runs <= 64) tb_fmt(t, "%s diff %08lx %lu\n", g->name, (unsigned long)k, (unsigned long)(j - k));
+            k = j;
+        }
+        tb_fmt(t, "%s size %lu diff runs %lu\n", g->name, (unsigned long)g->size, (unsigned long)runs);
+    }
+}
+
+/* Renders a text part into s_tx (the previous text part is freed). 1 = rendered, 0 = refused (reason set). */
+static int render_text(CtrdkPartKind kind, const char** reason) {
+    TBuf t;
+    memset(&t, 0, sizeof t);
+    if (kind == CTRDK_PART_CPU) render_cpu_live(&t);
+    else if (kind == CTRDK_PART_MAPS) render_maps(&t);
+    else if (kind == CTRDK_PART_GPULIST) render_gpulist(&t);
+    else if (kind == CTRDK_PART_GPUREGS) render_gpuregs(&t);
+    else if (kind == CTRDK_PART_GSP) tb_fmt(&t, "gsp: not dumped (libctru gspSharedMem is a local symbol; OPEN)\n");
+    else if (kind == CTRDK_PART_CACHE) render_cache(&t);
+    else if (kind == CTRDK_PART_SYS) render_sys(&t);
+    else {
+        if (reason) *reason = "app: the providers write files and cannot be streamed (OPEN)";
+        free(t.b);
         return 0;
     }
-    if (part->kind == CTRDK_PART_REGION) {
-        const RegionRec* r = find_reg(part->name);
-        if (!r) {
-            if (reason) *reason = "no such region";
-            return 0;
-        }
-        uint32_t off = part->has_range ? part->addr : 0, len = part->has_range ? part->len : r->size;
-        if (off > r->size || len > r->size - off || len > max) {
-            if (reason) *reason = "outside the region or over the cap";
-            return 0;
-        }
-        *size = len;
-        return 1;
+    if (t.oom || !t.b) {
+        free(t.b);
+        if (reason) *reason = "out of heap for the text part";
+        return 0;
     }
+    ctrdk_dump_part_release();
+    s_tx = t.b;
+    s_tx_n = t.n;
+    s_tx_kind = kind;
+    return 1;
+}
+
+static int stream_region(const CtrdkPart* part, uint32_t max, uint32_t* size, const char** reason) {
+    const RegionRec* r = NULL;
+    for (int k = 0; k < s_nregs && !r; k++)
+        if (!strcmp(s_regs[k].name, part->name)) r = &s_regs[k];
+    if (!r) {
+        if (reason) *reason = "no such region";
+        return 0;
+    }
+    uint32_t off = part->has_range ? part->addr : 0, len = part->has_range ? part->len : r->size;
+    if (off > r->size || len > r->size - off || len > max) {
+        if (reason) *reason = "outside the region or over the cap";
+        return 0;
+    }
+    *size = len;
+    return 1;
+}
+
+static int mem_or_hw_ok(const CtrdkPart* part, uint32_t max, uint32_t* size, const char** reason) {
     if (!ctrdk_part_range_ok(part->addr, part->len, max)) {
         if (reason) *reason = "length 0 or over the cap";
         return 0;
@@ -607,39 +771,96 @@ int ctrdk_dump_part_size(const CtrdkPart* part, uint32_t max, uint32_t* size, co
     return 1;
 }
 
+int ctrdk_dump_part_size(const CtrdkPart* part, uint32_t max, uint32_t* size, const char** reason) {
+    *size = 0;
+    switch (part->kind) {
+    case CTRDK_PART_REGION:
+        return stream_region(part, max, size, reason);
+    case CTRDK_PART_MEM:
+    case CTRDK_PART_HW:
+        return mem_or_hw_ok(part, max, size, reason);
+    case CTRDK_PART_CPU:
+    case CTRDK_PART_MAPS:
+    case CTRDK_PART_GPULIST:
+    case CTRDK_PART_GPUREGS:
+    case CTRDK_PART_GSP:
+    case CTRDK_PART_CACHE:
+    case CTRDK_PART_SYS:
+    case CTRDK_PART_APP:
+        if (!render_text(part->kind, reason)) return 0;
+        if (s_tx_n > max) {
+            if (reason) *reason = "text part over the cap";
+            return 0;
+        }
+        *size = s_tx_n;
+        return 1;
+    default:
+        if (reason) *reason = "bad part";
+        return 0;
+    }
+}
+
 int ctrdk_dump_part_read(const CtrdkPart* part, uint32_t off, void* buf, uint32_t n) {
-    uint32_t total = 0;
-    const char* why = "";
-    if (!stream_ok(part, &why)) return -1;
-    if (part->kind == CTRDK_PART_REGION) {
-        const RegionRec* r = find_reg(part->name);
-        if (!r || off > r->size) return -1;
-        uint32_t left = r->size - off;
-        total = n < left ? n : left;
-        memcpy(buf, (const uint8_t*)r->virt + off, total);
+    switch (part->kind) {
+    case CTRDK_PART_REGION: {
+        const RegionRec* r = NULL;
+        for (int k = 0; k < s_nregs && !r; k++)
+            if (!strcmp(s_regs[k].name, part->name)) r = &s_regs[k];
+        if (!r) return -1;
+        uint32_t base = part->has_range ? part->addr : 0;
+        uint32_t len = part->has_range ? part->len : r->size;
+        if (base > r->size || off > len) return -1;
+        uint32_t left = len - off;
+        uint32_t total = n < left ? n : left;
+        memcpy(buf, (const uint8_t*)r->virt + base + off, total);
         return (int)total;
     }
-    if (off > part->len) return -1;
-    uint32_t left = part->len - off;
-    total = n < left ? n : left;
-    if (part->kind == CTRDK_PART_MEM) {
+    case CTRDK_PART_MEM: {
+        if (off > part->len) return -1;
+        uint32_t left = part->len - off;
+        uint32_t total = n < left ? n : left;
         if (!mem_readable_range(part->addr + off, total)) return -1;
         memcpy(buf, (const void*)(uintptr_t)(part->addr + off), total);
         return (int)total;
     }
-    /* HW: whole 0x80 chunks, each read by GSPGPU_ReadHWRegs into a stack copy; a failed chunk gives zeros */
-    if (!ctrdk_hw_range_known(part->addr + off, total)) return -1;
-    uint32_t done = 0;
-    while (done < total) {
-        u32 chunk[HW_CHUNK / 4];
-        uint32_t at = part->addr + off + done;
-        uint32_t base = at & ~0x7Fu;
-        if (R_FAILED(GSPGPU_ReadHWRegs(base, chunk, (u8)HW_CHUNK))) memset(chunk, 0, sizeof chunk);
-        uint32_t skip = at - base;
-        uint32_t take = HW_CHUNK - skip;
-        if (take > total - done) take = total - done;
-        memcpy((uint8_t*)buf + done, (const uint8_t*)chunk + skip, take);
-        done += take;
+    case CTRDK_PART_HW: {
+        if (off > part->len) return -1;
+        uint32_t left = part->len - off;
+        uint32_t total = n < left ? n : left;
+        if (!ctrdk_hw_range_known(part->addr + off, total)) return -1;
+        uint32_t done = 0;
+        while (done < total) {
+            u32 chunk[HW_CHUNK / 4];
+            uint32_t at = part->addr + off + done;
+            uint32_t base = at & ~0x7Fu;
+            if (R_FAILED(GSPGPU_ReadHWRegs(base, chunk, (u8)HW_CHUNK))) memset(chunk, 0, sizeof chunk);
+            uint32_t skip = at - base;
+            uint32_t take = HW_CHUNK - skip;
+            if (take > total - done) take = total - done;
+            memcpy((uint8_t*)buf + done, (const uint8_t*)chunk + skip, take);
+            done += take;
+        }
+        return (int)done;
     }
-    return (int)done;
+    default: {
+        if (!s_tx || s_tx_kind != part->kind || off > s_tx_n) return -1;
+        uint32_t left = s_tx_n - off;
+        uint32_t total = n < left ? n : left;
+        memcpy(buf, s_tx + off, total);
+        return (int)total;
+    }
+    }
+}
+
+/* The registered regions as "name size" lines into out (n bytes, NUL-ended). Returns the length written. For dump list. */
+int ctrdk_dump_region_list(char* out, uint32_t n) {
+    uint32_t used = 0;
+    if (!out || !n) return 0;
+    for (int k = 0; k < s_nregs; k++) {
+        int w = snprintf(out + used, n - used, "%s %lu\n", s_regs[k].name, (unsigned long)s_regs[k].size);
+        if (w <= 0 || (uint32_t)w >= n - used) break;
+        used += (uint32_t)w;
+    }
+    out[used] = 0;
+    return (int)used;
 }
