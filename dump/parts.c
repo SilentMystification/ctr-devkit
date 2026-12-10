@@ -7,6 +7,16 @@
 
 #include "ctrdk/dump_parts.h"
 
+#include <stdio.h>
+
+int ctrdk_dump_rc_line(char* out, uint32_t n, const char* name, int rc) {
+    if (!out || !n) return 0;
+    int w = snprintf(out, n, "file %s: rc %d\n", name ? name : "?", rc);
+    if (w < 0) return 0;
+    if ((uint32_t)w >= n) return (int)(n - 1);
+    return w;
+}
+
 /* A number: hex with 0x, else decimal. Returns 1 when the whole text is a number that fits in 32 bits. */
 static int parse_num(const char* text, int n, uint32_t* out) {
     if (n <= 0) return 0;

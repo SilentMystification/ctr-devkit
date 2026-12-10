@@ -49,6 +49,10 @@ int ctrdk_part_parse(const char* spec, CtrdkPart* out);
  * The mapping check (svcQueryMemory, or the physical ranges) is the kit's job (dump.c). */
 int ctrdk_part_range_ok(uint32_t addr, uint32_t len, uint32_t max);
 
+/* The line "file <name>: rc <rc>\n" into out (n bytes). Returns its length. The writer appends it to parts.txt when a file
+ * write fails, so a stop in the middle of a dump leaves a line for each file that did not finish. */
+int ctrdk_dump_rc_line(char* out, uint32_t n, const char* name, int rc);
+
 /* The physical ranges a DMA read may take: FCRAM 0x20000000..0x28000000, VRAM 0x18000000..0x18600000. 1 when the whole
  * range lies in one of them. */
 int ctrdk_phys_range_known(uint32_t addr, uint32_t len);

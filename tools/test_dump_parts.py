@@ -35,6 +35,8 @@ def build_lib(out_dir):
     cdll.ctrdk_phys_range_known.restype = ctypes.c_int
     cdll.ctrdk_hw_range_known.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
     cdll.ctrdk_hw_range_known.restype = ctypes.c_int
+    cdll.ctrdk_dump_rc_line.argtypes = [ctypes.c_char_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_int]
+    cdll.ctrdk_dump_rc_line.restype = ctypes.c_int
     return cdll
 
 
@@ -97,6 +99,62 @@ class PartTests(unittest.TestCase):
         self.assertEqual(self.lib.ctrdk_hw_range_known(0x1EF00000, 0x2000), 1)
         self.assertEqual(self.lib.ctrdk_hw_range_known(0x1EF01000, 0x2000), 0)
         self.assertEqual(self.lib.ctrdk_hw_range_known(0x1ED02000, 0x100), 1)
+
+
+class WriterOrder(unittest.TestCase):
+    """The writer order and the rc line (CHANGE: a stop in the middle of a dump leaves a line per failed file).
+
+    dump.c needs the 3DS headers, so the order is checked on its source: the call sequence in ctrdk_dump_run and
+    ctrdk_dump_full must match the order the coder specified (lists, queue, registers, cpu, then the rest)."""
+
+    @classmethod
+    def setUpClass(cls):
+        with tempfile.TemporaryDirectory() as d:
+            cls.lib = build_lib(d)
+        with open(os.path.join(KIT, "dump", "dump.c"), encoding="utf-8", errors="replace") as f:
+            cls.src = f.read()
+
+    def rc(self, name, rc):
+        buf = ctypes.create_string_buffer(200)
+        n = self.lib.ctrdk_dump_rc_line(buf, 200, name.encode(), rc)
+        return buf.value.decode(), n
+
+    def test_rc_line_format(self):
+        self.assertEqual(self.rc("cpu.txt", -5), ("file cpu.txt: rc -5\n", len("file cpu.txt: rc -5\n")))
+        self.assertEqual(self.rc("hwregs.bin", 0)[0], "file hwregs.bin: rc 0\n")
+
+    def test_rc_line_truncates_and_handles_small_buffers(self):
+        buf = ctypes.create_string_buffer(8)
+        n = self.lib.ctrdk_dump_rc_line(buf, 8, b"list_e4.bin", 3)
+        self.assertEqual(n, 7)
+        self.assertEqual(buf.value, b"file li")
+        self.assertEqual(self.lib.ctrdk_dump_rc_line(None, 8, b"x", 1), 0)
+
+    def body(self, func):
+        i = self.src.index(func + "(")
+        j = self.src.index("\n}\n", i)
+        return self.src[i:j]
+
+    def calls(self, text, names):
+        pos = []
+        for nm in names:
+            k = text.find(nm)
+            self.assertGreaterEqual(k, 0, nm)
+            pos.append(k)
+        self.assertEqual(pos, sorted(pos), names)
+
+    def test_run_order(self):
+        body = self.body("int ctrdk_dump_run")
+        self.calls(body, ["ctrdk_dump_gpu_part();", "ctrdk_dump_cpu(cpu)", "ctrdk_dump_providers()"])
+
+    def test_full_order(self):
+        body = self.body("int ctrdk_dump_full")
+        self.calls(body, ['"gpulist"', '"gpuregs"', '"cpu"', '"maps"', '"gsp"', '"cache"', '"sys"', '"app"',
+                          '"hw:0x1EF00000:0x2000"'])
+
+    def test_gpu_part_lists_before_registers(self):
+        body = self.body("void ctrdk_dump_gpu_part")
+        self.calls(body, ["ctrdk_dump_gpu_queue();", "ctrdk_dump_hwregs(0x1EF00000u"])
 
 
 if __name__ == "__main__":

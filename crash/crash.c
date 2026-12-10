@@ -1008,6 +1008,7 @@ static void crash_report(CrashInfo* ci, int thread_dump_stuck) {
         dc.cpsr = ci->cpsr;
         dc.regs = ci->regs;
         dc.linear_free = s_info.linear_largest != NULL ? s_info.linear_largest() : 0;
+        ctrdk_dump_gpu_part(); /* lists, queue, registers (only with a GPU queue set) */
         ctrdk_dump_cpu(&dc);
         char tl[1536];
         int tn = 0;

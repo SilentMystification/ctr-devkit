@@ -46,6 +46,10 @@ typedef struct {
 } CtrdkDumpCpu;
 
 typedef void (*ctrdk_dump_provider_fn)(void* user);
+/* A step line for the app log (the crash log ring on PM64): "hangdump: step ...", "hangdump: file X ...". */
+typedef void (*ctrdk_dump_log_fn)(const char* text, void* user);
+/* Sets the log sink (NULL = none). Call once at start. */
+void ctrdk_dump_set_log(ctrdk_dump_log_fn fn, void* user);
 
 /* Adds a provider (up to 4). Call before the first dump. A full table ignores the call. */
 void ctrdk_dump_add_provider(ctrdk_dump_provider_fn fn, void* user);
@@ -75,6 +79,9 @@ void ctrdk_dump_note(const char* name, const void* virt, uint32_t size);
 void ctrdk_dump_gpu_list(const char* tag, const void* list, uint32_t size);
 /* The GPU hardware registers from addr for len bytes (len a multiple of 0x80), appended to hwregs.bin. */
 void ctrdk_dump_hwregs(uint32_t addr, uint32_t len);
+
+/* The GPU part of a dump: the lists and the queue (hang order), then the PICA and LCD registers. Only with a GPU queue set. */
+void ctrdk_dump_gpu_part(void);
 
 /* ---- parts and the GPU and cache checks (targeted grabs; see dump_parts.h for the spec) ---- */
 /* The app's GX queue (a gxCmdQueue_s*, as void*) and a linear scratch buffer of scratch_size bytes. With them the kit
