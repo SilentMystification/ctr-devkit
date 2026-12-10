@@ -36,6 +36,7 @@
 #include "ctrdk/threadname.h"
 #include "ctrdk/crash.h"
 #include "ctrdk/fbtext.h"
+#include "ctrdk/dump.h"
 
 #define HANDLER_STACK_BYTES 0x4000
 #define WD_STACK_BYTES 0x4000
@@ -977,6 +978,35 @@ static void crash_report(CrashInfo* ci, int thread_dump_stuck) {
      * bottom by the CPU at once, the top on a thread of its own, waited for at most 2.5 s. Without recovery
      * the 5 s deadline covers everything up to the screen and the guard thread ends the process at 15 s if
      * even that did not do it; with recovery a missed deadline only hands START to the watchdog thread. */
+    /* DUMP: the dump directory (CrashConfig.dump_dir): the CPU files, the thread table and the app's providers. Before the
+     * screen, so a missed deadline still leaves the files. */
+    if (s_cfg.dump_dir != NULL && ctrdk_dump_begin(s_cfg.dump_dir)) {
+        CtrdkDumpCpu dc;
+        memset(&dc, 0, sizeof(dc));
+        dc.kind = ci->kind;
+        dc.thread = ci->thread;
+        dc.pc = ci->pc;
+        dc.lr = ci->lr;
+        dc.sp = ci->sp;
+        dc.far = ci->far;
+        dc.fsr = ci->fsr;
+        dc.cpsr = ci->cpsr;
+        dc.regs = ci->regs;
+        dc.linear_free = s_info.linear_largest != NULL ? s_info.linear_largest() : 0;
+        ctrdk_dump_cpu(&dc);
+        char tl[1536];
+        int tn = 0;
+        for (int i = 0; i < s_nstacks && i < MAX_THREADS; i++) {
+            int w = snprintf(tl + tn, sizeof(tl) - (size_t)tn, "%s stack %08lx %08lx\n", s_stacks[i].name,
+                             (unsigned long)s_stacks[i].lo, (unsigned long)s_stacks[i].hi);
+            if (w <= 0 || tn + w >= (int)sizeof(tl)) break;
+            tn += w;
+        }
+        ctrdk_dump_file("threads.txt", tl, (uint32_t)tn);
+        ctrdk_dump_providers();
+        ctrdk_dump_end();
+        crash_printf("[CRASH] dump written: %s", s_cfg.dump_dir);
+    }
     bool apt = !thread_dump_stuck;
     bool recovery = s_recovery_on != 0;
     if (s_cfg.on_recovery != NULL) {

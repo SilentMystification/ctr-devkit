@@ -1,0 +1,81 @@
+/* ctr-devkit dump: a dump directory on the SD card, written at a crash, a fatal, a hang or on request.
+ *
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) the ctr-devkit authors
+ *
+ * Writer rules: safe in a watchdog or fault context. No malloc, a 4 KB stack buffer at most, POSIX open and write
+ * (no stdio, which allocates). Every file is replaced at each dump.
+ *
+ * Files of a dump (the dir is created):
+ *   regions.txt       one line per region a GPU list or a CPU can reach: "name virt phys size", "# " lines are notes
+ *   region_<n>.bin    the bytes of a region given with ctrdk_dump_region
+ *   list_<tag>.bin    the bytes of a GPU command list (ctrdk_dump_gpu_list)
+ *   hwregs.bin        GSPGPU_ReadHWRegs chunks, appended in call order; hwregs.txt notes each chunk's result code
+ *   cpu.txt           the CPU registers of a crash or a hang (ctrdk_dump_cpu)
+ *   stack.bin         4 KB of raw stack around sp
+ *   code_pc.bin, code_lr.bin   256 bytes of code around pc and lr (from pc-128, lr-128)
+ *   memmap.txt        the memory map from a svcQueryMemory walk: "base size perm state"
+ *   threads.txt       written by the crash handler: each registered thread's name and stack range
+ *   <app files>       whatever a provider writes with ctrdk_dump_file
+ *
+ * Providers: an app registers a function with ctrdk_dump_add_provider. A dump calls every provider after the kit's own
+ * files. The app writes its own regions, lists and state from there.
+ *
+ * Usage (the app, from its watchdog or a hook):
+ *     ctrdk_dump_add_provider(my_provider, NULL);   // once, at start
+ *     ctrdk_dump_run("sdmc:/3ds/myapp/hang");       // at the hang, the process stays up
+ */
+#ifndef CTRDK_DUMP_H
+#define CTRDK_DUMP_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* The CPU state of a crash or a hang, as the crash handler has it. regs points at r0..r12. */
+typedef struct {
+    const char* kind;   /* "data abort", "hang", ... */
+    const char* thread; /* the thread name, or "other" */
+    uint32_t pc, lr, sp, far, fsr, cpsr;
+    const uint32_t* regs; /* r0..r12 (13 words), NULL = not written */
+    uint32_t linear_free; /* the largest free linear block in bytes, 0 = not known */
+} CtrdkDumpCpu;
+
+typedef void (*ctrdk_dump_provider_fn)(void* user);
+
+/* Adds a provider (up to 4). Call before the first dump. A full table ignores the call. */
+void ctrdk_dump_add_provider(ctrdk_dump_provider_fn fn, void* user);
+
+/* A whole dump: begin, the kit's CPU part when cpu is not NULL, every provider, end. The caller is the watchdog or a
+ * fault handler: it must not hold a lock the providers need. Returns 0 if the directory could not be made. */
+int ctrdk_dump_run(const char* dir, const CtrdkDumpCpu* cpu);
+
+/* The pieces, for a caller that writes its own order. begin / end bracket a dump. */
+int ctrdk_dump_begin(const char* dir);
+void ctrdk_dump_end(void);
+/* The CPU files (cpu.txt, stack.bin, code_pc.bin, code_lr.bin, memmap.txt). Between begin and end. */
+void ctrdk_dump_cpu(const CtrdkDumpCpu* cpu);
+/* Calls every provider. Between begin and end. */
+void ctrdk_dump_providers(void);
+
+/* A raw file of the dump (name is a file name in the dump dir). */
+void ctrdk_dump_file(const char* name, const void* data, uint32_t size);
+
+/* A region with its bytes: region_<name>.bin and a regions.txt line (virt, phys, size). phys is osConvertVirtToPhys, or
+ * the VRAM mapping (virt 0x1F000000.. to phys 0x18000000..) when that gives 0. A NULL virt is skipped. */
+void ctrdk_dump_region(const char* name, const void* virt, uint32_t size);
+/* A region without bytes (the regions.txt line only). */
+void ctrdk_dump_note(const char* name, const void* virt, uint32_t size);
+/* A GPU command list: list_<tag>.bin with the bytes read through the cached mapping (no invalidate). Sizes over 1 MB
+ * are cut to 1 MB and the cut is noted in regions.txt. */
+void ctrdk_dump_gpu_list(const char* tag, const void* list, uint32_t size);
+/* The GPU hardware registers from addr for len bytes (len a multiple of 0x80), appended to hwregs.bin. */
+void ctrdk_dump_hwregs(uint32_t addr, uint32_t len);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

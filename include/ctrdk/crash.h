@@ -168,6 +168,9 @@ typedef struct {
      * (0 = 600). A running request (recovery_busy true) extends it. */
     int recovery_wait_seconds;
     bool (*recovery_busy)(void* user);
+    /* Dump directory (dump.h): every crash and hang report writes the CPU files and the app's providers there, before
+     * the screen. NULL = no dump. Added last: an app that zero-fills the config is unchanged. */
+    const char* dump_dir;
 } CrashConfig;
 
 /* crash_setup + crash_start. */

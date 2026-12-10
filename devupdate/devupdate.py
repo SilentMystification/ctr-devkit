@@ -1102,6 +1102,30 @@ def files_ls(args, remote=""):
     return out
 
 
+def cmd_dump(args):
+    """dump pull <dir>: every file of a dump folder (the kit's CPU and hang dumps, dump.h) into -o. Reuses files get and ls;
+    the folder is a path with the @sd/ form (the SD card root), e.g. @sd/3ds/PaperMario/hang."""
+    if args.action not in ("ls", "pull") or not args.paths:
+        raise SystemExit("devupdate: dump ls|pull <@sd/folder> [-o dir]")
+    remote = args.paths[0].rstrip("/")
+    try:
+        entries = [e for e in files_ls(args, remote) if not e[0]]
+        if args.action == "ls":
+            for _, size, name in sorted(entries, key=lambda e: e[2]):
+                print(f"- {size:>9} {name}")
+            return 0
+        out = Path(args.out or "dump")
+        out.mkdir(parents=True, exist_ok=True)
+        for _, size, name in sorted(entries, key=lambda e: e[2]):
+            data = files_get(args, f"{remote}/{name}")
+            (out / name).write_bytes(data)
+            print(f"devupdate: {remote}/{name} -> {out / name} ({len(data)} bytes)")
+    except RuntimeError as e:
+        print(f"devupdate: {e}")
+        return 1
+    return 0
+
+
 def cmd_files(args):
     act = args.action
     if act == "put":
@@ -2712,6 +2736,10 @@ def main():
     p.add_argument("--length", type=int, help="get --offset: at most this many bytes")
     p.add_argument("--append", action="store_true", help="get: add only the new bytes to the local file (-o), starting at its size")
     p.add_argument("--partial", action="store_true", help="get --append: also keep a last line without a newline")
+    p = sub.add_parser("dump", help="a dump folder of the console (ctrdk dump.h): ls or pull into -o")
+    p.add_argument("action", choices=["ls", "pull"])
+    p.add_argument("paths", nargs="*", help="the folder, e.g. @sd/3ds/PaperMario/hang")
+    p.add_argument("-o", "--out", help="pull: the local folder (default dump)")
     p = sub.add_parser("log",help="the game's latest.log (read-only folder): the last 200 lines")
     p.add_argument("--prev", action="store_true", help="previous.log, the last run's log")
     p.add_argument("--crash", action="store_true", help="crash.txt, the crash handler's report (the same folder)")
@@ -2817,7 +2845,7 @@ def main():
         ap.error("give --ip or set N3DS_IP (Azahar: --ip 127.0.0.1)")
     try:
         return {"ping": cmd_ping, "reboot": cmd_reboot, "push": cmd_push, "restart": cmd_restart, "report": cmd_report, "set": cmd_set,
-                "launch": cmd_launch, "bootstrap": cmd_bootstrap, "files": cmd_files, "queue": cmd_queue,
+                "launch": cmd_launch, "bootstrap": cmd_bootstrap, "files": cmd_files, "dump": cmd_dump, "queue": cmd_queue,
                 "log": cmd_log, "supervisor": cmd_supervisor, "loop": cmd_loop,
                 "luma-dumps": cmd_luma_dumps, "debug": cmd_debug}[args.cmd](args)
     except OSError as e:

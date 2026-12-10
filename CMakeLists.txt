@@ -20,10 +20,16 @@ add_library(ctrdk_fbtext STATIC "${CMAKE_CURRENT_LIST_DIR}/crash/fbtext.c")
 target_include_directories(ctrdk_fbtext PUBLIC "${CMAKE_CURRENT_LIST_DIR}/include")
 target_compile_options(ctrdk_fbtext PRIVATE ${CTRDK_FLAGS})
 
+# The dump directory writer (dump.h): no stdio, no malloc. A game that writes its own dumps links it alone.
+add_library(ctrdk_dump STATIC "${CMAKE_CURRENT_LIST_DIR}/dump/dump.c")
+target_include_directories(ctrdk_dump PUBLIC "${CMAKE_CURRENT_LIST_DIR}/include")
+target_compile_options(ctrdk_dump PRIVATE ${CTRDK_FLAGS})
+target_link_libraries(ctrdk_dump PUBLIC ctru)
+
 add_library(ctrdk_crash STATIC "${CMAKE_CURRENT_LIST_DIR}/crash/crash.c" "${CMAKE_CURRENT_LIST_DIR}/crash/exitprims.c")
 target_include_directories(ctrdk_crash PUBLIC "${CMAKE_CURRENT_LIST_DIR}/include")
 target_compile_options(ctrdk_crash PRIVATE ${CTRDK_FLAGS})
-target_link_libraries(ctrdk_crash PUBLIC ctrdk_fbtext)
+target_link_libraries(ctrdk_crash PUBLIC ctrdk_fbtext ctrdk_dump)
 
 add_library(ctrdk_devupdate STATIC
     "${CMAKE_CURRENT_LIST_DIR}/devupdate/devupdate.c"
