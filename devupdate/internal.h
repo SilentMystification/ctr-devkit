@@ -80,6 +80,9 @@ bool du_rel_ok(const char* rel);
 void du_files_mkdirs(const char* rel_file); /* the folders above files_dir/rel_file */
 void du_cmd_files(int fd, const char* args, uint32_t size, uint32_t crc);
 
+/* dump_cmd.c */
+void du_cmd_dump(int fd, const char* args); /* the dump command: list, now, full, parts (args: max=, sd) */
+
 /* queue.c */
 void du_queue_init(const char* launch_args); /* from devupdate_start: reads ctrdkq=N, loads the entry */
 void du_cmd_queue(int fd, const char* args, uint32_t size, uint32_t crc, bool recovery);

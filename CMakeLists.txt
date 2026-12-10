@@ -34,6 +34,7 @@ target_link_libraries(ctrdk_crash PUBLIC ctrdk_fbtext ctrdk_dump)
 add_library(ctrdk_devupdate STATIC
     "${CMAKE_CURRENT_LIST_DIR}/devupdate/devupdate.c"
     "${CMAKE_CURRENT_LIST_DIR}/devupdate/exitprims.c"
+    "${CMAKE_CURRENT_LIST_DIR}/devupdate/dump_cmd.c"
     "${CMAKE_CURRENT_LIST_DIR}/devupdate/files.c"
     "${CMAKE_CURRENT_LIST_DIR}/devupdate/proto.c"
     "${CMAKE_CURRENT_LIST_DIR}/devupdate/queue.c"
@@ -41,7 +42,7 @@ add_library(ctrdk_devupdate STATIC
     "${CMAKE_CURRENT_LIST_DIR}/devupdate/view.c")
 target_include_directories(ctrdk_devupdate PUBLIC "${CMAKE_CURRENT_LIST_DIR}/include")
 target_compile_options(ctrdk_devupdate PRIVATE ${CTRDK_FLAGS})
-target_link_libraries(ctrdk_devupdate PUBLIC ctrdk_fbtext)
+target_link_libraries(ctrdk_devupdate PUBLIC ctrdk_fbtext ctrdk_dump)
 
 # ARM11 PMU and SCU counters (svcControlPerformanceCounter), for per-frame logging.
 add_library(ctrdk_perf STATIC "${CMAKE_CURRENT_LIST_DIR}/perf/perf.c")
