@@ -1012,8 +1012,10 @@ static void crash_report(CrashInfo* ci, int thread_dump_stuck) {
         char tl[1536];
         int tn = 0;
         for (int i = 0; i < s_nstacks && i < MAX_THREADS; i++) {
-            int w = snprintf(tl + tn, sizeof(tl) - (size_t)tn, "%s stack %08lx %08lx\n", s_stacks[i].name,
-                             (unsigned long)s_stacks[i].lo, (unsigned long)s_stacks[i].hi);
+            s32 prio = -1;
+            if (s_stacks[i].handle != 0) svcGetThreadPriority(&prio, s_stacks[i].handle); /* the duplicated thread handle */
+            int w = snprintf(tl + tn, sizeof(tl) - (size_t)tn, "%s stack %08lx %08lx prio %ld\n", s_stacks[i].name,
+                             (unsigned long)s_stacks[i].lo, (unsigned long)s_stacks[i].hi, (long)prio);
             if (w <= 0 || tn + w >= (int)sizeof(tl)) break;
             tn += w;
         }

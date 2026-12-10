@@ -195,21 +195,26 @@ void ctrdk_dump_cpu(const CtrdkDumpCpu* cpu) {
 }
 
 void ctrdk_dump_maps(void) {
-    /* the memory map: a walk of svcQueryMemory from 0 up (the first region of each query is the one at addr) */
-    static char map[DUMP_MAP_MAX * 48];
-    int mn = 0;
+    /* the memory map: a walk of svcQueryMemory from 0 up, one line written per region (no table: the walk is the list) */
+    if (!s_active) return;
+    char path[DUMP_PATH_MAX + 16];
+    snprintf(path, sizeof path, "%s/memmap.txt", s_dir);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) return;
     uint32_t addr = 0;
     for (int i = 0; i < DUMP_MAP_MAX; i++) {
         MemInfo mi;
         PageInfo pi;
         if (R_FAILED(svcQueryMemory(&mi, &pi, addr)) || mi.size == 0) break;
-        mn += snprintf(map + mn, sizeof map - mn, "%08lx %08lx perm %02lx state %02lx\n", (unsigned long)mi.base_addr,
-                       (unsigned long)mi.size, (unsigned long)mi.perm, (unsigned long)mi.state);
+        char line[64];
+        int n = snprintf(line, sizeof line, "%08lx %08lx perm %02lx state %02lx\n", (unsigned long)mi.base_addr,
+                         (unsigned long)mi.size, (unsigned long)mi.perm, (unsigned long)mi.state);
+        write(fd, line, (size_t)n);
         if (mi.base_addr + mi.size <= addr) break;
         addr = mi.base_addr + mi.size;
         if (!addr) break;
     }
-    put_path("memmap.txt", map, (uint32_t)mn);
+    close(fd);
 }
 
 void ctrdk_dump_providers(void) {
@@ -356,11 +361,9 @@ void ctrdk_dump_gpu_queue(void) {
     if (cur > mx) cur = mx;
     if (last > cur) last = cur;
     if (cur - last > 127u) last = cur - 127u;
-    u32 head[4] = {q->numEntries, cur, last, 0};
-    static u32 buf[4 + 8 * 127]; /* static: 4 KB, the queue copy of the header and the entries */
-    memcpy(buf, head, 16);
-    memcpy(&buf[4], &q->entries[last], (cur - last) * sizeof(gxCmdEntry_s));
-    put_path("queue.bin", buf, 16u + (cur - last) * (uint32_t)sizeof(gxCmdEntry_s));
+    const u32 head[4] = {q->numEntries, cur, last, 0}; /* the header, then the entries straight from the queue (no copy) */
+    put_path("queue.bin", head, 16);
+    append_path("queue.bin", &q->entries[last], (cur - last) * (uint32_t)sizeof(gxCmdEntry_s));
     for (unsigned i = last; i < cur; i++) {
         const gxCmdEntry_s* e = &q->entries[i];
         if ((e->data[0] & 0xFFu) != 0x01u) continue;
@@ -394,10 +397,13 @@ void ctrdk_dump_sys(void) {
     put_path("sys.txt", t, (uint32_t)n);
 }
 
-/* ---- gsp.bin: the GSP shared memory of the process (libctru maps it at 0x10002000; GUESS from libctru, OPEN until read) ---- */
+/* ---- gsp.txt: the GSP shared memory is not dumped. libctru.a has gspSharedMem as a local symbol (nm: b), so the kit
+ * cannot name it. gspInit maps it with svcMapMemoryBlock from a mappableAlloc block of 4096 bytes (checked in the libctru
+ * disassembly); the command area is at block + 0x800 + thread * 0x200 (OPEN: the offsets from the disassembly, not run). */
 void ctrdk_dump_gsp(void) {
-    if (readable(0x10002000u) && readable(0x10002000u + 0xFFCu)) put_path("gspshared.bin", (const void*)0x10002000u, 0x1000u);
-    else put_path("gspshared.txt", "gsp shared memory at 0x10002000 is not readable\n", 47);
+    static const char note[] = "gsp: not dumped. libctru gspSharedMem is a local symbol; the block is a mappableAlloc 4096 bytes\n"
+                               "mapped by gspInit (svcMapMemoryBlock). The address is not known to the kit (OPEN).\n";
+    put_path("gsp.txt", note, (uint32_t)sizeof(note) - 1u);
 }
 
 /* ---- a part by name: a range of memory or a register range, safe before the read ---- */
