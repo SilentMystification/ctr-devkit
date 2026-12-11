@@ -223,18 +223,38 @@ def cmd_reboot(args):
     (NS_RebootToTitle; a dead GPU does not matter, no GPU call is on that path). Falls back to a hardware
     reset that comes back at HOME. Dev builds only. --wait N: then ping until the game answers again."""
     link = Link(args)
+    seen = []
+
+    def on_line(line, s, buf):
+        seen.append(line)
+        return print_line(line, s, buf)
+
     try:
         with link.connect() as s:
             s.sendall(header("reboot", token=args.token))
-            rc = finish(link.lines(s, print_line))
+            last = link.lines(s, on_line)
     except OSError as e:
         print(f"devupdate: reboot: no connection: {e}")
         return 2
+    rc = reboot_result(last, seen)
     if rc != 0:
         return rc
     if args.wait > 0:
         return 0 if reboot_wait(args, args.wait) else 3
     return 0
+
+
+def reboot_result(last, seen):
+    """The exit status of a reboot command. The console answers "ok rebooting" and then drops the link (the game's server
+    goes down with the reboot): a closed connection after that line is the expected end, 0. Any other end is a failure."""
+    if last == "done":
+        print("devupdate: done")
+        return 0
+    if any(line.startswith("ok rebooting") for line in seen) and last == "error connection closed by the console":
+        print("devupdate: the console closed the link after 'ok rebooting' (expected for a reboot)")
+        return 0
+    print(f"devupdate: {last}")
+    return 1
 
 
 def reboot_wait(args, seconds):
