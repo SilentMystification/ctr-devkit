@@ -215,5 +215,77 @@ class WriterOrder(unittest.TestCase):
         self.assertIn("GSPGPU_ReadHWRegs(off, buf, n)", helper)
 
 
+class WriterStuck(unittest.TestCase):
+    """The hang writer with a stuck GPU, run on the host (tools/dump_host). dump.c, parts.c and a stub of the libctru calls
+    are built into one program; the GPU queue calls abort if the writer touches the busy queue, and the register read blocks
+    (the 3 s timeout is what the writer sees). The test passes when every expected file is written, the register step is
+    the last step, and no line of cachecheck.txt is cut."""
+
+    EXPECT = {"list_e4.bin": 64, "queue.bin": 64, "region_vmain.bin": 1024, "region_idx.bin": 512,
+              "region_mask_lin.bin": 256, "state.txt": 22}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.exe = os.path.join(cls.tmp.name, "writer_stuck")
+        dump_host = os.path.join(KIT, "tools", "dump_host")
+        subprocess.run(["cc", "-std=gnu11", "-no-pie", "-Wall", "-Wextra", "-Werror", "-Wno-format-truncation",
+                        "-I", dump_host, "-I", os.path.join(KIT, "include"),
+                        "-o", cls.exe, os.path.join(KIT, "dump", "dump.c"), os.path.join(KIT, "dump", "parts.c"),
+                        os.path.join(dump_host, "stub.c"), os.path.join(dump_host, "writer_stuck.c"), "-lpthread"],
+                       check=True)
+        cls.out_dir = os.path.join(cls.tmp.name, "hang")
+        cls.proc = subprocess.run([cls.exe, cls.out_dir], capture_output=True, text=True, timeout=60)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def path(self, name):
+        return os.path.join(self.out_dir, name)
+
+    def read(self, name):
+        with open(self.path(name), encoding="utf-8", errors="replace") as f:
+            return f.read()
+
+    def test_writer_finishes_with_a_stuck_gpu(self):
+        # an abort (a touch of the busy queue) or a hang would show here as a bad return code or a timeout
+        self.assertEqual(self.proc.returncode, 0, self.proc.stderr)
+        self.assertIn("run 1 gsp 00400000", self.proc.stdout)  # the first register read: PICA at 0x1EF00000 - 0x1EB00000
+
+    def test_expected_files_have_their_sizes(self):
+        for name, size in self.EXPECT.items():
+            self.assertTrue(os.path.isfile(self.path(name)), name)
+            self.assertEqual(os.path.getsize(self.path(name)), size, name)
+        for name in ("sys.txt", "regions.txt", "hwregs.bin", "hwregs.txt", "cachecheck.txt"):
+            self.assertTrue(os.path.isfile(self.path(name)), name)
+        self.assertGreater(os.path.getsize(self.path("sys.txt")), 0)
+        self.assertGreater(os.path.getsize(self.path("regions.txt")), 0)
+
+    def test_cachecheck_notes_the_stuck_queue_without_cut_lines(self):
+        lines = self.read("cachecheck.txt").split("\n")
+        self.assertEqual(lines.count("cachecheck: queue stuck, no RAM view"), 3)
+        for line in lines[:-1]:
+            self.assertTrue(line.startswith(("region ", "flush ", "cachecheck: queue stuck, no RAM view")), repr(line))
+
+    def test_register_step_is_reached_and_times_out(self):
+        self.assertIn("no answer in 3 s", self.read("hwregs.txt"))
+        self.assertIn("1ef00000 no answer in 3 s", self.read("hwregs.txt"))
+
+    def test_no_parts_refusal_when_every_file_is_written(self):
+        # parts.txt holds the rc lines of failed files only: with every file written it is not made
+        self.assertFalse(os.path.exists(self.path("parts.txt")))
+
+    def test_step_order(self):
+        out = self.proc.stdout
+        marks = ["hangdump: step gpulist start", "hangdump: file list_e4.bin start", "hangdump: file queue.bin start",
+                 "hangdump: step app start", "hangdump: file state.txt start", "hangdump: step sys start",
+                 "hangdump: step hwregs 1ef00000 8192 start"]
+        pos = [out.index(m) for m in marks]
+        self.assertEqual(pos, sorted(pos), marks)
+        # the register step is the last step of the dump: its timeout line is the last step line
+        self.assertEqual(out.rfind("hangdump: step "), out.index("hangdump: step hwregs 1ef00000 no answer in 3 s"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

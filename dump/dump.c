@@ -447,13 +447,13 @@ static void cache_check(const char* name, const void* virt, uint32_t size) {
     append_path("cachecheck.txt", line, (uint32_t)n);
     if (!s_gpu_q || !s_scratch || size > s_scratch_n) return;
     if (s_gpu_stuck) {
-        append_path("cachecheck.txt", "cachecheck: queue stuck, no RAM view\n", 39);
+        append_path("cachecheck.txt", "cachecheck: queue stuck, no RAM view\n", sizeof "cachecheck: queue stuck, no RAM view\n" - 1);
         return;
     }
     int rc = dma_read(virt, s_scratch, size);
     if (rc == 0) {
         s_gpu_stuck = 1;
-        append_path("cachecheck.txt", "cachecheck: queue stuck, no RAM view\n", 39);
+        append_path("cachecheck.txt", "cachecheck: queue stuck, no RAM view\n", sizeof "cachecheck: queue stuck, no RAM view\n" - 1);
         return;
     }
     if (rc < 0) {
@@ -723,7 +723,11 @@ CtrdkDumpCpu ctrdk_dump_here(void) {
     c.kind = "live";
     c.thread = "caller";
     uint32_t sp;
+#if defined(__arm__)
     __asm__ volatile("mov %0, sp" : "=r"(sp));
+#else /* the host test (tools/dump_host): no ARM stack pointer */
+    sp = (uint32_t)(uintptr_t)__builtin_frame_address(0);
+#endif
     c.sp = sp;
     c.pc = (uint32_t)(uintptr_t)__builtin_return_address(0);
     c.linear_free = linearSpaceFree();
