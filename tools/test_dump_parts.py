@@ -190,6 +190,23 @@ class WriterOrder(unittest.TestCase):
         self.assertIn("write(fd, bounce + done", wb)
         self.assertIn("DUMP_BOUNCE", self.src)
 
+    def test_dma_read_refuses_a_stuck_or_busy_queue(self):
+        # the RAM view never requests a DMA or waits on a queue that is stuck or has entries GX has not completed
+        body = self.body("static int dma_read")
+        guard = body.index("s_gpu_stuck")
+        self.assertIn("q->lastEntry < q->curEntry", body[:guard + 80])
+        self.assertLess(guard, body.index("GX_RequestDma("))
+        self.assertLess(body.index("q->lastEntry < q->curEntry"), body.index("GX_RequestDma("))
+        self.assertIn("void ctrdk_dump_set_gpu_stuck(int on)", self.src)
+
+    def test_sys_text_cannot_run_past_its_buffer(self):
+        # every sys line goes through sys_add (clamped to SYS_TEXT - 1); no raw snprintf with a computed size
+        body = self.body("void ctrdk_dump_sys")
+        self.assertNotIn("snprintf", body)
+        self.assertIn("sys_add(t, n,", body)
+        helper = self.body("static int sys_add")
+        self.assertIn("return (int)SYS_TEXT - 1;", helper)
+
     def test_gsp_reads_only_through_the_helper(self):
         # every GSP read takes an absolute address and goes through gsp_read (the one call to GSPGPU_ReadHWRegs)
         self.assertEqual(self.src.count("GSPGPU_ReadHWRegs("), 1)

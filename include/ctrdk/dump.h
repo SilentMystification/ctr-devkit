@@ -89,6 +89,8 @@ void ctrdk_dump_gpu_regs(void);
 /* The app's GX queue (a gxCmdQueue_s*, as void*) and a linear scratch buffer of scratch_size bytes. With them the kit
  * runs the RAM view of every region (a GSP DMA copy, no cache flush) and the gpulist part. Call once at start. */
 void ctrdk_dump_set_gpu(void* queue, void* scratch, uint32_t scratch_size);
+/* Marks the GPU stuck (1) or not (0). A stuck GPU gets no RAM view and no DMA request: the cache check notes "queue stuck". */
+void ctrdk_dump_set_gpu_stuck(int on);
 /* Records a GSPGPU_FlushDataCache call (the last 64 are kept). The app calls it at each flush site. */
 void ctrdk_dump_note_flush(const void* ptr, uint32_t size);
 /* A region the app names for region:<name>, and for the cache check. Up to 24. */

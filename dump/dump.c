@@ -418,11 +418,17 @@ void ctrdk_dump_set_gpu(void* queue, void* scratch, uint32_t scratch_size) {
     s_gpu_stuck = 0;
 }
 
+/* The caller's word that the GPU is stuck (the hang path): every RAM view is then refused with "queue stuck" and no DMA
+ * request is made (dma_read). */
+void ctrdk_dump_set_gpu_stuck(int on) { s_gpu_stuck = on ? 1 : 0; }
+
 /* The RAM view of virt..+n: a GSP DMA copy into dst, no cache flush before it. 1 = done in 200 ms, 0 = the queue did not
- * finish (stuck), -1 = no room in the queue, -2 = the request failed. */
+ * finish (stuck), -1 = no room in the queue, -2 = the request failed. A queue that is stuck (the caller's flag) or has
+ * entries GX has not completed (lastEntry < curEntry) is not touched: a request and a wait on it would block the dump. */
 static int dma_read(const void* virt, void* dst, uint32_t n) {
     gxCmdQueue_s* q = s_gpu_q;
     if (!q) return -2;
+    if (s_gpu_stuck || q->lastEntry < q->curEntry) return 0;
     if ((unsigned)q->numEntries + 4u >= (unsigned)q->maxEntries) return -1;
     if (R_FAILED(GX_RequestDma((u32*)virt, (u32*)dst, n))) return -2;
     gxCmdQueueRun(q);
@@ -530,26 +536,38 @@ void ctrdk_dump_gpu_queue(void) {
 }
 
 /* ---- sys.txt: the tick, process and system info (svc results are written as they are, with the result code) ---- */
+#define SYS_TEXT 1024u
+/* Appends one formatted line to t (n bytes used). A line that does not fit is cut at the end of t: n never passes SYS_TEXT - 1. */
+static int sys_add(char* t, int n, const char* fmt, ...) __attribute__((format(printf, 3, 4)));
+static int sys_add(char* t, int n, const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int w = vsnprintf(t + n, SYS_TEXT - (uint32_t)n, fmt, ap);
+    va_end(ap);
+    if (w < 0) return n;
+    if ((uint32_t)w >= SYS_TEXT - (uint32_t)n) return (int)SYS_TEXT - 1;
+    return n + w;
+}
+
 void ctrdk_dump_sys(void) {
-    char t[1024];
+    char t[SYS_TEXT];
     int n = 0;
-    n += snprintf(t + n, sizeof t - (size_t)n, "tick %llu\n", (unsigned long long)svcGetSystemTick());
+    n = sys_add(t, n, "tick %llu\n", (unsigned long long)svcGetSystemTick());
     for (u32 type = 0; type <= 4; type++) {
         s64 v = 0;
         Result r = svcGetProcessInfo(&v, CUR_PROCESS_HANDLE, type);
-        n += snprintf(t + n, sizeof t - (size_t)n, "process %lu rc %08lx value %lld\n", (unsigned long)type, (unsigned long)r, (long long)v);
+        n = sys_add(t, n, "process %lu rc %08lx value %lld\n", (unsigned long)type, (unsigned long)r, (long long)v);
     }
     for (u32 type = 0; type <= 2; type++)
         for (s32 param = 0; param <= 3; param++) {
             s64 v = 0;
             Result r = svcGetSystemInfo(&v, type, param);
-            n += snprintf(t + n, sizeof t - (size_t)n, "system %lu %ld rc %08lx value %lld\n", (unsigned long)type, (long)param, (unsigned long)r, (long long)v);
+            n = sys_add(t, n, "system %lu %ld rc %08lx value %lld\n", (unsigned long)type, (long)param, (unsigned long)r, (long long)v);
         }
-    n += snprintf(t + n, sizeof t - (size_t)n, "memory app used %lu size %lu system used %lu base used %lu linear free %lu\n",
-                  (unsigned long)osGetMemRegionUsed(MEMREGION_APPLICATION), (unsigned long)osGetMemRegionSize(MEMREGION_APPLICATION),
-                  (unsigned long)osGetMemRegionUsed(MEMREGION_SYSTEM), (unsigned long)osGetMemRegionUsed(MEMREGION_BASE),
-                  (unsigned long)linearSpaceFree());
-    if (n >= (int)sizeof t) n = (int)sizeof t - 1;
+    n = sys_add(t, n, "memory app used %lu size %lu system used %lu base used %lu linear free %lu\n",
+                (unsigned long)osGetMemRegionUsed(MEMREGION_APPLICATION), (unsigned long)osGetMemRegionSize(MEMREGION_APPLICATION),
+                (unsigned long)osGetMemRegionUsed(MEMREGION_SYSTEM), (unsigned long)osGetMemRegionUsed(MEMREGION_BASE),
+                (unsigned long)linearSpaceFree());
     put_path("sys.txt", t, (uint32_t)n);
 }
 
