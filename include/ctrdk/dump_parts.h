@@ -60,6 +60,9 @@ int ctrdk_phys_range_known(uint32_t addr, uint32_t len);
  * 0x1EF00000..0x1EF02000 (PICA). The LCD and DMA bounds are from the page, not from a console read (OPEN). 1 when the
  * whole range lies in one of them. */
 int ctrdk_hw_range_known(uint32_t addr, uint32_t len);
+/* The GSP register read takes an offset from 0x1EB00000. An absolute address abs (4-aligned, n bytes, n 1..0x80, inside
+ * 0x1EB00000..0x1EF20000) gives the offset in *off and returns 1. Otherwise 0 and *off is not set. */
+int ctrdk_gsp_offset(uint32_t abs, uint32_t n, uint32_t* off);
 
 #ifdef __cplusplus
 }

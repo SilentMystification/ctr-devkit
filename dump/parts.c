@@ -125,3 +125,10 @@ int ctrdk_hw_range_known(uint32_t addr, uint32_t len) {
     return in_range(addr, len, 0x1EB00000u, 0x1EB02000u) || in_range(addr, len, 0x1ED02000u, 0x1ED04000u) ||
            in_range(addr, len, 0x1EF00000u, 0x1EF02000u);
 }
+
+int ctrdk_gsp_offset(uint32_t abs, uint32_t n, uint32_t* off) {
+    if (!off || (abs & 3u) || n == 0 || n > 0x80u) return 0;
+    if (!in_range(abs, n, 0x1EB00000u, 0x1EB00000u + 0x420000u)) return 0;
+    *off = abs - 0x1EB00000u;
+    return 1;
+}

@@ -80,8 +80,10 @@ void ctrdk_dump_gpu_list(const char* tag, const void* list, uint32_t size);
 /* The GPU hardware registers from addr for len bytes (len a multiple of 0x80), appended to hwregs.bin. */
 void ctrdk_dump_hwregs(uint32_t addr, uint32_t len);
 
-/* The GPU part of a dump: the lists and the queue (hang order), then the PICA and LCD registers. Only with a GPU queue set. */
+/* The GPU part of a dump: the lists and the queue (hang order). Only with a GPU queue set. The registers are ctrdk_dump_gpu_regs, the last step. */
 void ctrdk_dump_gpu_part(void);
+/* The PICA and LCD registers (hwregs.bin, hwregs.txt). The last step of a dump: the GSP read can block. */
+void ctrdk_dump_gpu_regs(void);
 
 /* ---- parts and the GPU and cache checks (targeted grabs; see dump_parts.h for the spec) ---- */
 /* The app's GX queue (a gxCmdQueue_s*, as void*) and a linear scratch buffer of scratch_size bytes. With them the kit

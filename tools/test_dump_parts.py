@@ -145,16 +145,57 @@ class WriterOrder(unittest.TestCase):
 
     def test_run_order(self):
         body = self.body("int ctrdk_dump_run")
-        self.calls(body, ["ctrdk_dump_gpu_part();", "ctrdk_dump_cpu(cpu)", "ctrdk_dump_providers()"])
+        self.calls(body, ["ctrdk_dump_gpu_part();", "ctrdk_dump_providers()", "ctrdk_dump_sys()", "ctrdk_dump_cpu(cpu)",
+                          "ctrdk_dump_gpu_regs();"])
 
     def test_full_order(self):
         body = self.body("int ctrdk_dump_full")
-        self.calls(body, ['"gpulist"', '"gpuregs"', '"cpu"', '"maps"', '"gsp"', '"cache"', '"sys"', '"app"',
+        self.calls(body, ['"gpulist"', '"cpu"', '"maps"', '"gsp"', '"cache"', '"sys"', '"app"', '"gpuregs"',
                           '"hw:0x1EF00000:0x2000"'])
 
-    def test_gpu_part_lists_before_registers(self):
+    def test_gpu_part_lists_only(self):
         body = self.body("void ctrdk_dump_gpu_part")
-        self.calls(body, ["ctrdk_dump_gpu_queue();", "ctrdk_dump_hwregs(0x1EF00000u"])
+        self.calls(body, ["ctrdk_dump_gpu_queue();"])
+        self.assertNotIn("ctrdk_dump_hwregs", body)
+
+    def test_gsp_offset(self):
+        off = ctypes.c_uint32(0)
+        ok = self.lib.ctrdk_gsp_offset
+        ok.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32)]
+        ok.restype = ctypes.c_int
+        self.assertEqual(ok(0x1EF00000, 0x80, ctypes.byref(off)), 1)
+        self.assertEqual(off.value, 0x400000)                      # PICA: offset from 0x1EB00000
+        self.assertEqual(ok(0x1ED02A04, 4, ctypes.byref(off)), 1)
+        self.assertEqual(off.value, 0x202A04)                      # the LCD fill of the old ctrulib call
+        self.assertEqual(ok(0x1EB00000, 0x80, ctypes.byref(off)), 1)
+        self.assertEqual(off.value, 0)
+        self.assertEqual(ok(0x1EB00000, 0x100, ctypes.byref(off)), 0)  # over one read (0x80)
+        self.assertEqual(ok(0x1EF1FF80, 0x80, ctypes.byref(off)), 1)  # last 0x80 bytes of the range
+        self.assertEqual(ok(0x1EF20000, 4, ctypes.byref(off)), 0)     # past the range
+        self.assertEqual(ok(0x1EB00000 - 4, 4, ctypes.byref(off)), 0)  # before the range
+        self.assertEqual(ok(0x1EB00002, 4, ctypes.byref(off)), 0)     # not 4-aligned
+        self.assertEqual(ok(0x1EF00000, 0x84, ctypes.byref(off)), 0)  # longer than 0x80
+        self.assertEqual(ok(0x1EF00000, 0, ctypes.byref(off)), 0)     # empty
+        self.assertEqual(ok(0x1EF00000, 4, None), 0)                  # no output
+
+    def test_writes_go_through_the_bounce_buffer(self):
+        # put_path and append_path_raw write from a copy (the source may be IO memory the FS cannot read)
+        put = self.body("static int put_path")
+        self.assertIn("write_bounced(fd, data, size, s_bounce)", put)
+        i = self.src.index("static void append_path_raw(const char* name, const void* data, uint32_t size) {")
+        app = self.src[i:self.src.index("\n}\n", i)]
+        self.assertIn("write_bounced(fd, data, size, bounce)", app)
+        wb = self.body("static int write_bounced")
+        self.assertIn("memcpy(bounce, p, n)", wb)
+        self.assertIn("write(fd, bounce + done", wb)
+        self.assertIn("DUMP_BOUNCE", self.src)
+
+    def test_gsp_reads_only_through_the_helper(self):
+        # every GSP read takes an absolute address and goes through gsp_read (the one call to GSPGPU_ReadHWRegs)
+        self.assertEqual(self.src.count("GSPGPU_ReadHWRegs("), 1)
+        helper = self.body("static Result gsp_read")
+        self.assertIn("ctrdk_gsp_offset(abs, n, &off)", helper)
+        self.assertIn("GSPGPU_ReadHWRegs(off, buf, n)", helper)
 
 
 if __name__ == "__main__":

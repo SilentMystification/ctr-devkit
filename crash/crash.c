@@ -1008,7 +1008,7 @@ static void crash_report(CrashInfo* ci, int thread_dump_stuck) {
         dc.cpsr = ci->cpsr;
         dc.regs = ci->regs;
         dc.linear_free = s_info.linear_largest != NULL ? s_info.linear_largest() : 0;
-        ctrdk_dump_gpu_part(); /* lists, queue, registers (only with a GPU queue set) */
+        ctrdk_dump_gpu_part(); /* lists and queue (only with a GPU queue set); the registers are read at the end */
         ctrdk_dump_cpu(&dc);
         char tl[1536];
         int tn = 0;
@@ -1024,6 +1024,7 @@ static void crash_report(CrashInfo* ci, int thread_dump_stuck) {
         ctrdk_dump_maps();
         ctrdk_dump_sys();
         ctrdk_dump_providers();
+        ctrdk_dump_gpu_regs(); /* last: the GSP read can block while the GPU is stuck */
         ctrdk_dump_end();
         crash_printf("[CRASH] dump written: %s", s_cfg.dump_dir);
     }
