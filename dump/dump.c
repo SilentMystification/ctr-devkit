@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  * Copyright (c) the ctr-devkit authors
  */
+#include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -13,8 +14,15 @@
 
 #include <3ds.h>
 
+static void append_path_raw(const char* name, const void* data, uint32_t size);
+
 #include "ctrdk/dump.h"
 #include "ctrdk/dump_parts.h"
+
+/* ---- the log callback (the app's log: the crash log ring on PM64) and the step lines ---- */
+static ctrdk_dump_log_fn s_log;
+static void* s_log_user;
+static int mem_readable_range(uint32_t addr, uint32_t len);
 
 #define DUMP_PATH_MAX 200
 #define DUMP_PROVIDERS 4
@@ -23,6 +31,16 @@
 #define DUMP_CODE_HALF 128u
 #define DUMP_MAP_MAX 512
 #define HW_CHUNK 0x80u
+#define DUMP_BOUNCE 4096u /* the copy size of every file write: the source may be IO memory (QTM, VRAM) the FS cannot read */
+#define GSP_BAD_RANGE ((Result)0xE0000001u) /* a register read refused before the call (no offset, or out of range) */
+
+/* GSPGPU_ReadHWRegs takes an offset from 0x1EB00000. The kit keeps absolute addresses: the check and the offset are in
+ * ctrdk_gsp_offset (parts.c). A refused address makes no call and returns GSP_BAD_RANGE. */
+static Result gsp_read(uint32_t abs, u32* buf, u8 n) {
+    uint32_t off = 0;
+    if (!ctrdk_gsp_offset(abs, n, &off)) return GSP_BAD_RANGE;
+    return GSPGPU_ReadHWRegs(off, buf, n);
+}
 
 static char s_dir[DUMP_PATH_MAX];
 static int s_reg_fd = -1;
@@ -39,31 +57,83 @@ void ctrdk_dump_add_provider(ctrdk_dump_provider_fn fn, void* user) {
 }
 
 /* dir/name, replaced. open and write only: no stdio buffer, no malloc. */
-static void put_path(const char* name, const void* data, uint32_t size) {
-    char path[DUMP_PATH_MAX + 64];
-    if (!s_active) return;
-    snprintf(path, sizeof path, "%s/%s", s_dir, name);
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-    if (fd < 0) return;
-    const char* p = (const char*)data;
-    uint32_t left = size;
-    while (left) {
-        ssize_t w = write(fd, p, left);
-        if (w <= 0) break;
-        p += w;
-        left -= (uint32_t)w;
+void ctrdk_dump_set_log(ctrdk_dump_log_fn fn, void* user) {
+    s_log = fn;
+    s_log_user = user;
+}
+
+/* One step line to the app log (when set). */
+static void logf_(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void logf_(const char* fmt, ...) {
+    char line[160];
+    if (!s_log) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    if (n >= (int)sizeof line) n = (int)sizeof line - 1;
+    line[n] = 0;
+    s_log(line, s_log_user);
+}
+
+/* dir/name, replaced. One open, the write loop, fsync, close, in that order. A file that fails leaves "file X: rc N" in
+ * parts.txt, so a stop in the middle never leaves an empty file without a line. Returns 0, or the negative errno. */
+static uint8_t s_bounce[DUMP_BOUNCE]; /* put_path only (the main thread); append_path_raw has its own on the stack */
+
+/* Writes size bytes from data to fd through bounce: each chunk is copied first (the source may be IO memory), then written.
+ * Returns 0, or the negative errno (or -1 for a short write of 0). */
+static int write_bounced(int fd, const void* data, uint32_t size, uint8_t* bounce) {
+    const uint8_t* p = (const uint8_t*)data;
+    while (size) {
+        uint32_t n = size < DUMP_BOUNCE ? size : DUMP_BOUNCE;
+        memcpy(bounce, p, n);
+        uint32_t done = 0;
+        while (done < n) {
+            ssize_t w = write(fd, bounce + done, n - done);
+            if (w <= 0) return w < 0 ? -errno : -1;
+            done += (uint32_t)w;
+        }
+        p += n;
+        size -= n;
     }
-    close(fd);
+    return 0;
+}
+
+static int put_path(const char* name, const void* data, uint32_t size) {
+    char path[DUMP_PATH_MAX + 64];
+    char line[96];
+    int rc = 0;
+    if (!s_active) return -1;
+    snprintf(path, sizeof path, "%s/%s", s_dir, name);
+    logf_("hangdump: file %s start (%lu bytes)", name, (unsigned long)size);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) {
+        rc = -errno;
+    } else {
+        rc = write_bounced(fd, data, size, s_bounce);
+        if (rc == 0 && fsync(fd) != 0) rc = -errno;
+        if (close(fd) != 0 && rc == 0) rc = -errno;
+    }
+    if (rc) {
+        int n = ctrdk_dump_rc_line(line, sizeof line, name, rc);
+        append_path_raw("parts.txt", line, (uint32_t)n);
+    }
+    logf_("hangdump: file %s done rc %d", name, rc);
+    return rc;
 }
 
 /* dir/name, appended (created when missing). */
-static void append_path(const char* name, const void* data, uint32_t size) {
+static void append_path(const char* name, const void* data, uint32_t size) { append_path_raw(name, data, size); }
+
+static void append_path_raw(const char* name, const void* data, uint32_t size) {
     char path[DUMP_PATH_MAX + 64];
     if (!s_active) return;
     snprintf(path, sizeof path, "%s/%s", s_dir, name);
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0666);
     if (fd < 0) return;
-    write(fd, data, size);
+    uint8_t bounce[DUMP_BOUNCE]; /* the stack: the hw worker and the main thread both append */
+    write_bounced(fd, data, size, bounce);
     close(fd);
 }
 
@@ -143,27 +213,96 @@ void ctrdk_dump_note(const char* name, const void* virt, uint32_t size) {
 
 void ctrdk_dump_gpu_list(const char* tag, const void* list, uint32_t size) {
     char file[64];
+    char line[120];
     if (!list || !size) return;
     if (size > DUMP_LIST_MAX) {
         reg_line("# list %s cut from %lu to %lu bytes\n", tag, (unsigned long)size, (unsigned long)DUMP_LIST_MAX);
         size = DUMP_LIST_MAX;
     }
+    if (!mem_readable_range((uint32_t)(uintptr_t)list, size)) { /* the list address is not mapped: a note, no read (a read would fault) */
+        int n = snprintf(line, sizeof line, "list_%s: not readable (%08lx +%lu)\n", tag, (unsigned long)(uintptr_t)list, (unsigned long)size);
+        append_path_raw("parts.txt", line, (uint32_t)n);
+        return;
+    }
     snprintf(file, sizeof file, "list_%s.bin", tag);
     put_path(file, list, size);
 }
 
-void ctrdk_dump_hwregs(uint32_t addr, uint32_t len) {
-    u32 buf[HW_CHUNK / 4];
-    char line[80];
-    for (uint32_t off = 0; off < len; off += HW_CHUNK) {
-        Result res = GSPGPU_ReadHWRegs(addr + off, buf, (u8)HW_CHUNK);
+/* The GSP register read runs on a thread of its own: GSPGPU_ReadHWRegs can block when the GPU is stuck. The caller waits
+ * 3 s; past that the read goes on in the thread (it writes hwregs.bin itself) and the caller notes the state and goes on.
+ * A second read waits for the first (noted and skipped). */
+typedef struct {
+    uint32_t addr, len, done;
+} HwJob;
+static HwJob s_hw;
+static LightEvent s_hw_ev;
+static volatile int s_hw_busy;
+
+static void hw_worker(void* arg) {
+    HwJob* j = (HwJob*)arg;
+    for (uint32_t off = 0; off < j->len; off += HW_CHUNK) {
+        u32 buf[HW_CHUNK / 4];
+        Result res = gsp_read(j->addr + off, buf, (u8)HW_CHUNK);
         if (R_FAILED(res)) {
             memset(buf, 0, sizeof buf);
-            int n = snprintf(line, sizeof line, "%08lx failed %08lx\n", (unsigned long)(addr + off), (unsigned long)res);
-            append_path("hwregs.txt", line, (uint32_t)n);
+            char line[80];
+            int n = res == GSP_BAD_RANGE
+                        ? snprintf(line, sizeof line, "%08lx out of the GSP register range, no read\n", (unsigned long)(j->addr + off))
+                        : snprintf(line, sizeof line, "%08lx failed %08lx\n", (unsigned long)(j->addr + off), (unsigned long)res);
+            append_path_raw("hwregs.txt", line, (uint32_t)n);
         }
-        append_path("hwregs.bin", buf, HW_CHUNK);
+        append_path_raw("hwregs.bin", buf, HW_CHUNK);
+        j->done = off + HW_CHUNK;
     }
+    s_hw_busy = 0;
+    LightEvent_Signal(&s_hw_ev);
+}
+
+void ctrdk_dump_hwregs(uint32_t addr, uint32_t len) {
+    char line[120];
+    if (!s_active || !len) return;
+    if (s_hw_busy) {
+        int n = snprintf(line, sizeof line, "%08lx skipped: an earlier GSP read is still running\n", (unsigned long)addr);
+        append_path_raw("hwregs.txt", line, (uint32_t)n);
+        logf_("hangdump: hwregs %08lx skipped, an earlier GSP read is still running", (unsigned long)addr);
+        return;
+    }
+    s_hw.addr = addr;
+    s_hw.len = len;
+    s_hw.done = 0;
+    LightEvent_Init(&s_hw_ev, RESET_ONESHOT);
+    s_hw_busy = 1;
+    Thread th = threadCreate(hw_worker, &s_hw, 0x4000, 0x30, -2, true);
+    if (!th) {
+        s_hw_busy = 0;
+        int n = snprintf(line, sizeof line, "%08lx no thread for the GSP read\n", (unsigned long)addr);
+        append_path_raw("hwregs.txt", line, (uint32_t)n);
+        logf_("hangdump: hwregs %08lx no thread", (unsigned long)addr);
+        return;
+    }
+    logf_("hangdump: step hwregs %08lx %lu start", (unsigned long)addr, (unsigned long)len);
+    if (LightEvent_WaitTimeout(&s_hw_ev, 3000000000LL) != 0) {
+        int n = snprintf(line, sizeof line, "%08lx no answer in 3 s, %lu bytes so far (the read goes on)\n", (unsigned long)addr,
+                         (unsigned long)s_hw.done);
+        append_path_raw("hwregs.txt", line, (uint32_t)n);
+        logf_("hangdump: step hwregs %08lx no answer in 3 s, %lu bytes so far", (unsigned long)addr, (unsigned long)s_hw.done);
+        return;
+    }
+    logf_("hangdump: step hwregs %08lx done", (unsigned long)addr);
+}
+
+/* The GPU part of a dump: the lists and the queue, then the hardware registers (PICA and LCD). Only with a GPU queue set. */
+void ctrdk_dump_gpu_part(void) {
+    if (!s_gpu_q) return;
+    logf_("hangdump: step gpulist start");
+    ctrdk_dump_gpu_queue();
+    logf_("hangdump: step gpulist done");
+}
+
+/* The PICA and LCD registers: the last step of a dump (the GSP read can block while the GPU is stuck). */
+void ctrdk_dump_gpu_regs(void) {
+    ctrdk_dump_hwregs(0x1EF00000u, 0x2000u);
+    ctrdk_dump_hwregs(0x1EB00000u, 0x100u);
 }
 
 /* The CPU part: registers, the stack and the code around pc and lr, the memory map, the heap usage. */
@@ -224,8 +363,20 @@ void ctrdk_dump_providers(void) {
 
 int ctrdk_dump_run(const char* dir, const CtrdkDumpCpu* cpu) {
     if (!ctrdk_dump_begin(dir)) return 0;
-    if (cpu) ctrdk_dump_cpu(cpu);
+    /* order: the lists and the queue, the app (state), the sys and CPU text, then the registers (the GSP read may block) */
+    ctrdk_dump_gpu_part();
+    logf_("hangdump: step app start");
     ctrdk_dump_providers();
+    logf_("hangdump: step app done");
+    logf_("hangdump: step sys start");
+    ctrdk_dump_sys();
+    logf_("hangdump: step sys done");
+    if (cpu) {
+        logf_("hangdump: step cpu start");
+        ctrdk_dump_cpu(cpu);
+        logf_("hangdump: step cpu done");
+    }
+    ctrdk_dump_gpu_regs();
     ctrdk_dump_end();
     return 1;
 }
@@ -357,14 +508,15 @@ static void ptr_dumps(const CtrdkDumpCpu* cpu) {
 /* ---- the GX queue in flight: queue.bin and list_e<i>.bin for each command list (id 01) ---- */
 void ctrdk_dump_gpu_queue(void) {
     gxCmdQueue_s* q = s_gpu_q;
-    if (!q || !q->entries) return;
+    if (!q || !q->entries) {
+        logf_("hangdump: gpulist: no GPU queue set");
+        return;
+    }
     unsigned cur = q->curEntry, last = q->lastEntry, mx = q->maxEntries;
     if (cur > mx) cur = mx;
     if (last > cur) last = cur;
     if (cur - last > 127u) last = cur - 127u;
-    const u32 head[4] = {q->numEntries, cur, last, 0}; /* the header, then the entries straight from the queue (no copy) */
-    put_path("queue.bin", head, 16);
-    append_path("queue.bin", &q->entries[last], (cur - last) * (uint32_t)sizeof(gxCmdEntry_s));
+    /* the lists first (each one a file, checked for a readable address), then the queue file */
     for (unsigned i = last; i < cur; i++) {
         const gxCmdEntry_s* e = &q->entries[i];
         if ((e->data[0] & 0xFFu) != 0x01u) continue;
@@ -372,6 +524,9 @@ void ctrdk_dump_gpu_queue(void) {
         snprintf(tag, sizeof tag, "e%u", i);
         ctrdk_dump_gpu_list(tag, (const void*)(uintptr_t)e->data[1], e->data[2]);
     }
+    const u32 head[4] = {q->numEntries, cur, last, 0}; /* the header, then the entries straight from the queue (no copy) */
+    put_path("queue.bin", head, 16);
+    append_path_raw("queue.bin", &q->entries[last], (cur - last) * (uint32_t)sizeof(gxCmdEntry_s));
 }
 
 /* ---- sys.txt: the tick, process and system info (svc results are written as they are, with the result code) ---- */
@@ -537,8 +692,9 @@ int ctrdk_dump_parts(const char* dir, const char* const* specs, int count, uint3
  * ranges. The same path as the targeted parts (ctrdk_dump_parts), with the length cap lifted. The thread stacks are the
  * crash handler's table (crash.c), not here. */
 int ctrdk_dump_full(const char* dir, const CtrdkDumpCpu* cpu) {
-    static const char* const all[] = {"cpu", "maps", "gpulist", "gpuregs", "gsp", "cache", "sys", "app",
-                                      "hw:0x1EF00000:0x2000", "hw:0x1EB00000:0x100", "hw:0x1ED02000:0x100"};
+    /* the order: the lists and the queue, the CPU, the maps and the rest, the registers last (the GSP read can block) */
+    static const char* const all[] = {"gpulist", "cpu", "maps", "gsp", "cache", "sys", "app",
+                                      "gpuregs", "hw:0x1EF00000:0x2000", "hw:0x1EB00000:0x100", "hw:0x1ED02000:0x100"};
     return ctrdk_dump_parts(dir, all, (int)(sizeof all / sizeof all[0]), 0xFFFFFFFFu, cpu);
 }
 
@@ -552,6 +708,7 @@ CtrdkDumpCpu ctrdk_dump_here(void) {
     __asm__ volatile("mov %0, sp" : "=r"(sp));
     c.sp = sp;
     c.pc = (uint32_t)(uintptr_t)__builtin_return_address(0);
+    c.linear_free = linearSpaceFree();
     return c;
 }
 
@@ -650,7 +807,7 @@ static void render_gpuregs(TBuf* t) {
     /* the PICA registers, 16 bytes a line, read in 0x80 chunks; a failed chunk is noted and reads as zeros */
     for (uint32_t off = 0; off < 0x2000u; off += 0x80u) {
         u32 chunk[0x80 / 4];
-        Result res = GSPGPU_ReadHWRegs(0x1EF00000u + off, chunk, (u8)0x80);
+        Result res = gsp_read(0x1EF00000u + off, chunk, (u8)0x80);
         if (R_FAILED(res)) {
             memset(chunk, 0, sizeof chunk);
             tb_fmt(t, "chunk %08lx failed %08lx\n", (unsigned long)(0x1EF00000u + off), (unsigned long)res);
@@ -833,7 +990,7 @@ int ctrdk_dump_part_read(const CtrdkPart* part, uint32_t off, void* buf, uint32_
             u32 chunk[HW_CHUNK / 4];
             uint32_t at = part->addr + off + done;
             uint32_t base = at & ~0x7Fu;
-            if (R_FAILED(GSPGPU_ReadHWRegs(base, chunk, (u8)HW_CHUNK))) memset(chunk, 0, sizeof chunk);
+            if (R_FAILED(gsp_read(base, chunk, (u8)HW_CHUNK))) memset(chunk, 0, sizeof chunk);
             uint32_t skip = at - base;
             uint32_t take = HW_CHUNK - skip;
             if (take > total - done) take = total - done;

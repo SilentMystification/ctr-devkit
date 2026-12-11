@@ -7,6 +7,16 @@
 
 #include "ctrdk/dump_parts.h"
 
+#include <stdio.h>
+
+int ctrdk_dump_rc_line(char* out, uint32_t n, const char* name, int rc) {
+    if (!out || !n) return 0;
+    int w = snprintf(out, n, "file %s: rc %d\n", name ? name : "?", rc);
+    if (w < 0) return 0;
+    if ((uint32_t)w >= n) return (int)(n - 1);
+    return w;
+}
+
 /* A number: hex with 0x, else decimal. Returns 1 when the whole text is a number that fits in 32 bits. */
 static int parse_num(const char* text, int n, uint32_t* out) {
     if (n <= 0) return 0;
@@ -114,4 +124,11 @@ int ctrdk_phys_range_known(uint32_t addr, uint32_t len) {
 int ctrdk_hw_range_known(uint32_t addr, uint32_t len) {
     return in_range(addr, len, 0x1EB00000u, 0x1EB02000u) || in_range(addr, len, 0x1ED02000u, 0x1ED04000u) ||
            in_range(addr, len, 0x1EF00000u, 0x1EF02000u);
+}
+
+int ctrdk_gsp_offset(uint32_t abs, uint32_t n, uint32_t* off) {
+    if (!off || (abs & 3u) || n == 0 || n > 0x80u) return 0;
+    if (!in_range(abs, n, 0x1EB00000u, 0x1EB00000u + 0x420000u)) return 0;
+    *off = abs - 0x1EB00000u;
+    return 1;
 }
