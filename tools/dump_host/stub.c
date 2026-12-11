@@ -83,12 +83,19 @@ Result GSPGPU_InvalidateDataCache(const void* adr, u32 size) {
     return 0;
 }
 
-/* A stuck GPU: the register read never returns. */
+/* The offsets are from 0x1EB00000 (GSPGPU_ReadHWRegs). The stuck windows are 0x400000..0x4000FF (0x1EF00000..0x1EF000FF) and
+ * 0x400400..0x4005FF (0x1EF00400..0x1EF005FF). A read outside them stopped the console (build 8185): the stub aborts. The read
+ * at 0x400400 never returns (a stuck GPU), so the caller's 3 s timeout is what the writer sees. */
 Result GSPGPU_ReadHWRegs(u32 reg_offset, u32* data, u8 size) {
-    (void)data;
-    (void)size;
     s_gsp_off = reg_offset;
-    for (;;) sleep(1000);
+    int in_window = (reg_offset >= 0x400000u && reg_offset + size <= 0x400100u) ||
+                    (reg_offset >= 0x400400u && reg_offset + size <= 0x400600u);
+    if (!in_window) {
+        fprintf(stderr, "FAIL: GSP read outside the stuck windows at offset %08lx size %u\n", (unsigned long)reg_offset, (unsigned)size);
+        abort();
+    }
+    if (reg_offset == 0x400400u) for (;;) sleep(1000);
+    for (u32 k = 0; k < size / 4u; k++) data[k] = 0xA5000000u | (reg_offset + 4u * k);
     return 0;
 }
 

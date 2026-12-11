@@ -251,7 +251,8 @@ class WriterStuck(unittest.TestCase):
     def test_writer_finishes_with_a_stuck_gpu(self):
         # an abort (a touch of the busy queue) or a hang would show here as a bad return code or a timeout
         self.assertEqual(self.proc.returncode, 0, self.proc.stderr)
-        self.assertIn("run 1 gsp 00400000", self.proc.stdout)  # the first register read: PICA at 0x1EF00000 - 0x1EB00000
+        # the last register read is the LCD mirror at 0x1EF00400 (offset 0x400400), the one that never returns
+        self.assertIn("run 1 gsp 00400400", self.proc.stdout)
 
     def test_expected_files_have_their_sizes(self):
         for name, size in self.EXPECT.items():
@@ -261,6 +262,8 @@ class WriterStuck(unittest.TestCase):
             self.assertTrue(os.path.isfile(self.path(name)), name)
         self.assertGreater(os.path.getsize(self.path("sys.txt")), 0)
         self.assertGreater(os.path.getsize(self.path("regions.txt")), 0)
+        # the stuck windows: 0x1EF00000..0x1EF000FF (256 bytes) were read; 0x1EF00400 never returned, nothing more was appended
+        self.assertEqual(os.path.getsize(self.path("hwregs.bin")), 256)
 
     def test_cachecheck_notes_the_stuck_queue_without_cut_lines(self):
         lines = self.read("cachecheck.txt").split("\n")
@@ -269,8 +272,12 @@ class WriterStuck(unittest.TestCase):
             self.assertTrue(line.startswith(("region ", "flush ", "cachecheck: queue stuck, no RAM view")), repr(line))
 
     def test_register_step_is_reached_and_times_out(self):
-        self.assertIn("no answer in 3 s", self.read("hwregs.txt"))
-        self.assertIn("1ef00000 no answer in 3 s", self.read("hwregs.txt"))
+        txt = self.read("hwregs.txt")
+        self.assertIn("1ef00400 no answer in 3 s", txt)
+        # every part of the request outside the stuck windows is a note, not a read (the stub aborts on such a read)
+        self.assertIn("1ef00100..1ef00400 skipped", txt)
+        self.assertIn("1ef00600..1ef02000 skipped", txt)
+        self.assertIn("1eb00000..1eb00100 skipped", txt)
 
     def test_no_parts_refusal_when_every_file_is_written(self):
         # parts.txt holds the rc lines of failed files only: with every file written it is not made
@@ -280,11 +287,11 @@ class WriterStuck(unittest.TestCase):
         out = self.proc.stdout
         marks = ["hangdump: step gpulist start", "hangdump: file list_e4.bin start", "hangdump: file queue.bin start",
                  "hangdump: step app start", "hangdump: file state.txt start", "hangdump: step sys start",
-                 "hangdump: step hwregs 1ef00000 8192 start"]
+                 "hangdump: step hwregs 1ef00000 256 start"]
         pos = [out.index(m) for m in marks]
         self.assertEqual(pos, sorted(pos), marks)
         # the register step is the last step of the dump: its timeout line is the last step line
-        self.assertEqual(out.rfind("hangdump: step "), out.index("hangdump: step hwregs 1ef00000 no answer in 3 s"))
+        self.assertEqual(out.rfind("hangdump: step "), out.index("hangdump: step hwregs 1ef00400 no answer in 3 s"))
 
 
 if __name__ == "__main__":

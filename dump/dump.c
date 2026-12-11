@@ -33,14 +33,7 @@ static int mem_readable_range(uint32_t addr, uint32_t len);
 #define HW_CHUNK 0x80u
 #define DUMP_BOUNCE 4096u /* the copy size of every file write: the source may be IO memory (QTM, VRAM) the FS cannot read */
 #define GSP_BAD_RANGE ((Result)0xE0000001u) /* a register read refused before the call (no offset, or out of range) */
-
-/* GSPGPU_ReadHWRegs takes an offset from 0x1EB00000. The kit keeps absolute addresses: the check and the offset are in
- * ctrdk_gsp_offset (parts.c). A refused address makes no call and returns GSP_BAD_RANGE. */
-static Result gsp_read(uint32_t abs, u32* buf, u8 n) {
-    uint32_t off = 0;
-    if (!ctrdk_gsp_offset(abs, n, &off)) return GSP_BAD_RANGE;
-    return GSPGPU_ReadHWRegs(off, buf, n);
-}
+#define GSP_STUCK_SKIP ((Result)0xE0000002u) /* a register read refused while the GPU is stuck (outside the stuck windows) */
 
 static char s_dir[DUMP_PATH_MAX];
 static int s_reg_fd = -1;
@@ -172,6 +165,29 @@ static gxCmdQueue_s* s_gpu_q;
 static uint8_t* s_scratch;
 static uint32_t s_scratch_n;
 static int s_gpu_stuck;
+
+/* The register windows a stuck GPU may read: 0x1EF00000..0x1EF000FF (the GPU external block) and 0x1EF00400..0x1EF005FF (the LCD
+ * mirror). A read at 0x1EF00600 and up stopped the system core on the console (build 8185), so a stuck GPU reads these only. */
+static const struct {
+    uint32_t lo, hi;
+} s_stuck_ok[] = {{0x1EF00000u, 0x1EF00100u}, {0x1EF00400u, 0x1EF00600u}};
+
+static int stuck_ok(uint32_t abs, uint32_t n) {
+    if (abs + n < abs) return 0;
+    for (unsigned i = 0; i < sizeof s_stuck_ok / sizeof s_stuck_ok[0]; i++)
+        if (abs >= s_stuck_ok[i].lo && abs + n <= s_stuck_ok[i].hi) return 1;
+    return 0;
+}
+
+/* GSPGPU_ReadHWRegs takes an offset from 0x1EB00000. The kit keeps absolute addresses: the check and the offset are in
+ * ctrdk_gsp_offset (parts.c). A refused address makes no call and returns GSP_BAD_RANGE; with the GPU stuck, an address
+ * outside the stuck windows returns GSP_STUCK_SKIP and makes no call. */
+static Result gsp_read(uint32_t abs, u32* buf, u8 n) {
+    uint32_t off = 0;
+    if (!ctrdk_gsp_offset(abs, n, &off)) return GSP_BAD_RANGE;
+    if (s_gpu_stuck && !stuck_ok(abs, n)) return GSP_STUCK_SKIP;
+    return GSPGPU_ReadHWRegs(off, buf, n);
+}
 static void ptr_dumps(const CtrdkDumpCpu* cpu);
 void ctrdk_dump_maps(void);
 
@@ -248,7 +264,9 @@ static void hw_worker(void* arg) {
             char line[80];
             int n = res == GSP_BAD_RANGE
                         ? snprintf(line, sizeof line, "%08lx out of the GSP register range, no read\n", (unsigned long)(j->addr + off))
-                        : snprintf(line, sizeof line, "%08lx failed %08lx\n", (unsigned long)(j->addr + off), (unsigned long)res);
+                        : res == GSP_STUCK_SKIP
+                              ? snprintf(line, sizeof line, "%08lx skipped: stuck GPU, not read\n", (unsigned long)(j->addr + off))
+                              : snprintf(line, sizeof line, "%08lx failed %08lx\n", (unsigned long)(j->addr + off), (unsigned long)res);
             append_path_raw("hwregs.txt", line, (uint32_t)n);
         }
         append_path_raw("hwregs.bin", buf, HW_CHUNK);
@@ -258,7 +276,8 @@ static void hw_worker(void* arg) {
     LightEvent_Signal(&s_hw_ev);
 }
 
-void ctrdk_dump_hwregs(uint32_t addr, uint32_t len) {
+/* One read job: a worker thread for len bytes from addr (the caller waits 3 s). Called by ctrdk_dump_hwregs only. */
+static void hw_read_job(uint32_t addr, uint32_t len) {
     char line[120];
     if (!s_active || !len) return;
     if (s_hw_busy) {
@@ -289,6 +308,39 @@ void ctrdk_dump_hwregs(uint32_t addr, uint32_t len) {
         return;
     }
     logf_("hangdump: step hwregs %08lx done", (unsigned long)addr);
+}
+
+/* A gap of the request that a stuck GPU does not read: a note in hwregs.txt (the bytes are not in hwregs.bin). */
+static void note_skip(uint32_t from, uint32_t to) {
+    char line[160];
+    int n = snprintf(line, sizeof line,
+                     "%08lx..%08lx skipped: stuck GPU, only 1EF00000..1EF000FF and 1EF00400..1EF005FF are read\n",
+                     (unsigned long)from, (unsigned long)to);
+    append_path_raw("hwregs.txt", line, (uint32_t)n);
+    logf_("hangdump: hwregs %08lx..%08lx skipped (stuck GPU)", (unsigned long)from, (unsigned long)to);
+}
+
+/* The registers addr..addr+len. With the GPU stuck only the stuck windows are read (one job each); the rest is noted. A
+ * live dump reads the whole request. */
+void ctrdk_dump_hwregs(uint32_t addr, uint32_t len) {
+    if (!s_active || !len) return;
+    if (!s_gpu_stuck) {
+        hw_read_job(addr, len);
+        return;
+    }
+    uint32_t at = addr;
+    uint32_t end = addr + len;
+    if (end < addr) end = 0xFFFFFFFFu;
+    for (unsigned i = 0; i < sizeof s_stuck_ok / sizeof s_stuck_ok[0] && at < end; i++) {
+        uint32_t lo = s_stuck_ok[i].lo, hi = s_stuck_ok[i].hi;
+        if (hi <= at || lo >= end) continue;
+        if (lo < at) lo = at;
+        if (hi > end) hi = end;
+        if (at < lo) note_skip(at, lo);
+        hw_read_job(lo, hi - lo);
+        at = hi;
+    }
+    if (at < end) note_skip(at, end);
 }
 
 /* The GPU part of a dump: the lists and the queue, then the hardware registers (PICA and LCD). Only with a GPU queue set. */
